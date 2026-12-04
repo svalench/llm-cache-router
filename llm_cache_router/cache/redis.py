@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -10,8 +11,14 @@ from typing import Any
 import numpy as np
 
 from llm_cache_router.cache.base import CacheBackend
-from llm_cache_router.embeddings.encoder import EncoderProtocol, HashingEncoder, SentenceEncoder
+from llm_cache_router.embeddings.encoder import (
+    EncoderProtocol,
+    build_encoder,
+    encode_text_async,
+)
 from llm_cache_router.models import CacheConfig, CacheEntry, LLMResponse, Message
+
+logger = logging.getLogger(__name__)
 
 redis_asyncio: Any
 RedisOperationError: type[Exception]
@@ -27,7 +34,13 @@ except ImportError:  # pragma: no cover
 
 
 class RedisSemanticCache(CacheBackend):
-    def __init__(self, config: CacheConfig, redis_client: Any = None) -> None:
+    def __init__(
+        self,
+        config: CacheConfig,
+        redis_client: Any = None,
+        *,
+        encoder: EncoderProtocol | None = None,
+    ) -> None:
         self._config = config
         self._namespace = config.redis_namespace
         self._index_key = f"{self._namespace}:entries"
@@ -40,14 +53,12 @@ class RedisSemanticCache(CacheBackend):
         self._timeouts = 0
         self._retries = 0
 
-        self._encoder: EncoderProtocol
-        if config.embedding_model == "hash":
-            self._encoder = HashingEncoder()
-        else:
-            try:
-                self._encoder = SentenceEncoder(config.embedding_model)
-            except Exception:  # pragma: no cover
-                self._encoder = HashingEncoder()
+        self._encoder, self._dimension = build_encoder(
+            config.embedding_model,
+            embedding_dimension=config.embedding_dimension,
+            allow_hash_fallback=config.allow_hash_fallback,
+            encoder=encoder,
+        )
 
         if redis_client is not None:
             self._redis = redis_client
@@ -64,6 +75,7 @@ class RedisSemanticCache(CacheBackend):
         messages: list[Message],
         *,
         model: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> tuple[CacheEntry | None, float | None]:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -74,7 +86,11 @@ class RedisSemanticCache(CacheBackend):
             return None, None
         candidate_ids = self._pick_candidate_ids(ids)
 
-        query_vec = self._encoder.encode(query_text)
+        query_vec = await encode_text_async(
+            self._encoder,
+            query_text,
+            expected_dimension=self._dimension,
+        )
         best_score = -1.0
         best_entry: CacheEntry | None = None
         stale_ids: list[str] = []
@@ -92,12 +108,22 @@ class RedisSemanticCache(CacheBackend):
                 continue
             if not self._model_matches(entry.model, model):
                 continue
+            if not self._fingerprint_matches(entry.request_fingerprint, request_fingerprint):
+                continue
             if self._config.exact_match and entry.query != query_text:
                 continue
             if entry.is_expired(now_ts):
                 stale_ids.append(entry_id)
                 await self._redis_call("delete", self._entry_key(entry_id))
                 self._expired_removed += 1
+                continue
+            if len(entry.embedding) != self._dimension:
+                logger.warning(
+                    "Skipping Redis cache entry %s with dimension %d (expected %d)",
+                    entry_id,
+                    len(entry.embedding),
+                    self._dimension,
+                )
                 continue
             score = self._cosine(query_vec, np.array(entry.embedding, dtype=np.float32))
             if score > best_score:
@@ -122,21 +148,28 @@ class RedisSemanticCache(CacheBackend):
         response: LLMResponse,
         *,
         model: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> None:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
             return
 
         now_ts = time.time()
+        embedding = await encode_text_async(
+            self._encoder,
+            query_text,
+            expected_dimension=self._dimension,
+        )
         entry = CacheEntry(
             query=query_text,
             response=response,
-            embedding=self._encoder.encode(query_text).tolist(),
+            embedding=embedding.tolist(),
             created_at_ts=now_ts,
             ttl=self._config.ttl,
             hit_count=0,
             model=model,
             key_version=self._config.key_version,
+            request_fingerprint=request_fingerprint,
         )
         await self._persist_entry(entry, refresh_score=True)
         await self._trim_max_entries()
@@ -196,6 +229,7 @@ class RedisSemanticCache(CacheBackend):
             "hit_count": entry.hit_count,
             "model": entry.model,
             "key_version": entry.key_version,
+            "request_fingerprint": entry.request_fingerprint,
             "response": entry.response.model_dump(),
         }
         await self._redis_call("set", key, json.dumps(payload), ex=entry.ttl)
@@ -207,7 +241,10 @@ class RedisSemanticCache(CacheBackend):
                 await self._redis_call("zadd", self._index_key, {entry_id: entry.created_at_ts})
 
     def _entry_id(self, entry: CacheEntry) -> str:
-        identity = json.dumps([entry.key_version, entry.model, entry.query], ensure_ascii=False)
+        identity = json.dumps(
+            [entry.key_version, entry.model, entry.request_fingerprint, entry.query],
+            ensure_ascii=False,
+        )
         return str(uuid.uuid5(uuid.NAMESPACE_DNS, identity))
 
     def _entry_key(self, entry_id: str) -> str:
@@ -229,6 +266,7 @@ class RedisSemanticCache(CacheBackend):
             hit_count=int(payload.get("hit_count", 0)),
             model=payload.get("model"),
             key_version=str(payload.get("key_version", "v1")),
+            request_fingerprint=payload.get("request_fingerprint"),
         )
 
     @staticmethod

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from llm_cache_router.embeddings.encoder import HashingEncoder
 
@@ -69,3 +70,46 @@ def test_hashing_encoder_out_of_vocabulary_text() -> None:
     assert vec.shape == (384,)
     assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-6
     np.testing.assert_array_equal(vec, encoder.encode("zzqxj wvknrp 12345 !@#$% привет世界"))
+
+
+@pytest.mark.asyncio
+async def test_build_encoder_explicit_error_and_opt_in_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_cache_router.embeddings import encoder as enc_mod
+
+    def fail_sentence_transformer(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise RuntimeError("weights missing")
+
+    monkeypatch.setattr(enc_mod, "sentence_transformer_class", fail_sentence_transformer)
+
+    with pytest.raises(enc_mod.EmbeddingError, match="Failed to initialize"):
+        enc_mod.build_encoder("all-MiniLM-L6-v2", allow_hash_fallback=False)
+
+    fallback, dim = enc_mod.build_encoder(
+        "all-MiniLM-L6-v2", embedding_dimension=128, allow_hash_fallback=True
+    )
+    assert isinstance(fallback, enc_mod.HashingEncoder)
+    assert dim == 128
+
+
+@pytest.mark.asyncio
+async def test_encode_text_async_validates_shape_and_finiteness() -> None:
+    from llm_cache_router.embeddings.encoder import EmbeddingError, encode_text_async
+
+    class BadShapeEncoder:
+        def encode(self, text: str) -> np.ndarray:
+            del text
+            return np.ones(16, dtype=np.float32)
+
+    class NanEncoder:
+        def encode(self, text: str) -> np.ndarray:
+            del text
+            return np.array([1.0, float("nan"), 0.0, 0.0], dtype=np.float32)
+
+    with pytest.raises(EmbeddingError, match="shape"):
+        await encode_text_async(BadShapeEncoder(), "hello", expected_dimension=64)
+
+    with pytest.raises(EmbeddingError, match="non-finite"):
+        await encode_text_async(NanEncoder(), "hello", expected_dimension=4)

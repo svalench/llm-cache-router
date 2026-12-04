@@ -29,6 +29,7 @@
 - [Cache Invalidation, Versioning & Exact Match](#cache-invalidation-versioning--exact-match)
 - [Multimodal Messages & Cache Keys](#multimodal-messages--cache-keys)
 - [Budget and Cost Tracking](#budget-and-cost-tracking)
+- [OpenAI-Compatible Gateway (InferRoute)](#openai-compatible-gateway-inferroute)
 - [FastAPI Integration](#fastapi-integration)
 - [Async Context Manager](#async-context-manager)
 - [Supported Providers](#supported-providers)
@@ -387,6 +388,96 @@ print(stats.budget_remaining_usd)     # None if no limit is set
 print(stats.cache_hit_rate)           # 0.0–1.0
 ```
 
+## OpenAI-Compatible Gateway (InferRoute)
+
+InferRoute wraps the `llm_cache_router` core in a reusable FastAPI gateway (`llm_cache_router/gateway/`) with `create_app(router_or_config)` so any OpenAI SDK client can connect by changing `base_url`.
+
+> **Security notice:** The gateway does not enforce client authentication or rate limiting in this milestone. It binds to `127.0.0.1` by default for local development—**do not expose it on `0.0.0.0` or public networks** until authentication is enabled.
+
+### Local Setup & Launch
+
+```bash
+pip install "llm-cache-router[fastapi]" "uvicorn>=0.30"
+# Set provider credentials in your shell or .env (never hardcode keys)
+export OPENAI_API_KEY="..."
+llm-cache-router serve
+# Or via uvicorn directly:
+uvicorn llm_cache_router.gateway.app:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+Key environment variables (see [.env.example](.env.example)):
+
+| Variable | Default | Description |
+|---|---|---|
+| `INFERROUTE_HOST` / `INFERROUTE_PORT` | `127.0.0.1` / `8000` | Local bind host and port |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `MINIMAX_API_KEY`, `QWEN_API_KEY` | — | Provider credentials (at least one provider required for live calls) |
+| `OPENAI_MODELS`, `ANTHROPIC_MODELS`, `GEMINI_MODELS`, `OLLAMA_MODELS`, ... | Provider defaults | Comma-separated model IDs exposed via `GET /v1/models` |
+| `OPENAI_COMPATIBLE_BASE_URL`, `OPENAI_COMPATIBLE_API_KEY`, `OPENAI_COMPATIBLE_MODELS` | — | Custom OpenAI-compatible upstream (e.g. vLLM, OpenRouter) |
+| `CACHE_BACKEND`, `CACHE_THRESHOLD`, `CACHE_TTL`, `CACHE_KEY_VERSION`, `CACHE_EXACT_MATCH` | `memory`, `0.92`, `3600`, `v1`, `false` | Semantic cache settings |
+| `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION`, `ALLOW_HASH_FALLBACK` | `all-MiniLM-L6-v2`, auto, `false` | Embedding encoder settings |
+| `ROUTING_STRATEGY`, `FALLBACK_CHAIN` | `cheapest_first`, — | Supported core routing strategies |
+| `DAILY_BUDGET_USD`, `MONTHLY_BUDGET_USD` | — | Post-call spend accounting limits |
+
+### Endpoints
+
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions (non-streaming `chat.completion` and SSE `chat.completion.chunk` + `data: [DONE]`). Emits `X-InferRoute-Cache-Hit`, `X-InferRoute-Provider`, and `X-InferRoute-Cost-USD` (when known) diagnostic headers.
+- `GET /v1/models` — Lists configured models without exposing provider credentials.
+- `GET /health` — Returns liveness and cache/provider readiness (`503` if degraded).
+- `GET /metrics` — Prometheus metrics endpoint (enabled by default).
+
+### Supported & Unsupported Parameters
+
+- **Supported on `/v1/chat/completions`:** `model`, `messages` (incl. `system`, `developer`, `user`, `assistant`, `tool`), `stream`, `stream_options.include_usage`, `temperature`, `max_tokens`, `max_completion_tokens`, `top_p`, `stop`, `frequency_penalty`, `presence_penalty`, `seed`, `n`, `response_format` (`text`, `json_object`, `json_schema`), `tools`, `tool_choice`, `parallel_tool_calls`.
+- **Safe cache bypass:** Requests with `n > 1`, `tools`, `tool_choice`, or `parallel_tool_calls` bypass semantic caching and execute directly against the upstream provider.
+- **Unsupported parameters (rejected with HTTP 400):** Unknown fields (such as `logprobs`, `logit_bias`, `audio`, `modalities`, `prediction`, `store`, `user`), `stream_options` when `stream=false`, and passing both `max_tokens` and `max_completion_tokens` simultaneously are rejected with an OpenAI `invalid_request_error` envelope.
+
+### Python OpenAI SDK Example
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="local-dev")
+resp = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Explain semantic caching in one sentence."}],
+    temperature=0.0,
+)
+print(resp.choices[0].message.content)
+```
+
+### Streaming Example (Python)
+
+```python
+stream = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Stream a haiku about latency."}],
+    stream=True,
+    stream_options={"include_usage": True},
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
+    if chunk.usage:
+        print(f"\nTokens: {chunk.usage.total_tokens}")
+```
+
+### JavaScript / TypeScript OpenAI SDK Example
+
+```javascript
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "http://127.0.0.1:8000/v1",
+  apiKey: "local-dev",
+});
+
+const resp = await client.chat.completions.create({
+  model: "gpt-4o-mini",
+  messages: [{ role: "user", content: "Explain semantic caching in one sentence." }],
+});
+console.log(resp.choices[0].message.content);
+```
+
 ## FastAPI Integration
 
 ```bash
@@ -457,6 +548,7 @@ llm_cache_router/
   strategies/     # cheapest, fastest, fallback
   embeddings/     # SentenceEncoder, HashingEncoder
   cost/           # CostTracker with daily/monthly budgets
+  gateway/        # OpenAI-compatible FastAPI gateway (/v1/chat/completions, /v1/models, /health)
   middleware/     # FastAPI middleware
   observability/  # Prometheus metrics
   models.py       # Pydantic models (Message, LLMResponse, CacheEntry, ...)

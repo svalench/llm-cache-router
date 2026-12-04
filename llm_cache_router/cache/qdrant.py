@@ -8,7 +8,12 @@ from typing import Any
 from uuid import uuid4
 
 from llm_cache_router.cache.base import CacheBackend
-from llm_cache_router.embeddings.encoder import EncoderProtocol, HashingEncoder, SentenceEncoder
+from llm_cache_router.embeddings.encoder import (
+    EmbeddingError,
+    EncoderProtocol,
+    build_encoder,
+    encode_text_async,
+)
 from llm_cache_router.models import CacheConfig, CacheEntry, LLMResponse, Message
 
 _qdrant_client: Any | None
@@ -49,7 +54,12 @@ logger = logging.getLogger(__name__)
 
 
 class QdrantSemanticCache(CacheBackend):
-    def __init__(self, config: CacheConfig) -> None:
+    def __init__(
+        self,
+        config: CacheConfig,
+        *,
+        encoder: EncoderProtocol | None = None,
+    ) -> None:
         if (
             AsyncQdrantClient is None or VectorParams is None or Distance is None
         ):  # pragma: no cover
@@ -58,7 +68,6 @@ class QdrantSemanticCache(CacheBackend):
                 "Install with: pip install 'llm-cache-router[qdrant]'"
             )
         self._config = config
-        self._dimension = 384
         self._collection_name = config.qdrant_collection
         self._client = AsyncQdrantClient(
             url=config.qdrant_url,
@@ -68,27 +77,32 @@ class QdrantSemanticCache(CacheBackend):
         self._collection_ready = False
         self._total_vectors = 0
 
-        self._encoder: EncoderProtocol
-        if config.embedding_model == "hash":
-            self._encoder = HashingEncoder(self._dimension)
-        else:
-            try:
-                self._encoder = SentenceEncoder(config.embedding_model)
-            except Exception:  # pragma: no cover
-                self._encoder = HashingEncoder(self._dimension)
+        self._encoder, self._dimension = build_encoder(
+            config.embedding_model,
+            embedding_dimension=config.embedding_dimension,
+            allow_hash_fallback=config.allow_hash_fallback,
+            encoder=encoder,
+        )
 
     async def get(
         self,
         messages: list[Message],
         *,
         model: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> tuple[CacheEntry | None, float | None]:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
             return None, None
 
         await self._ensure_collection()
-        embedding = self._encoder.encode(query_text).tolist()
+        embedding = (
+            await encode_text_async(
+                self._encoder,
+                query_text,
+                expected_dimension=self._dimension,
+            )
+        ).tolist()
         qdrant_client: Any = self._client
         search_kwargs: dict[str, Any] = {
             "collection_name": self._collection_name,
@@ -98,6 +112,20 @@ class QdrantSemanticCache(CacheBackend):
             "score_threshold": self._config.threshold,
         }
         query_filter = self._build_query_filter(model, query_text)
+        if (
+            request_fingerprint is not None
+            and Filter is not None
+            and FieldCondition is not None
+            and MatchValue is not None
+        ):
+            fp_cond = FieldCondition(
+                key="request_fingerprint",
+                match=MatchValue(value=request_fingerprint),
+            )
+            if query_filter is not None and hasattr(query_filter, "must"):
+                must = list(query_filter.must or [])
+                must.append(fp_cond)
+                query_filter = Filter(must=must)
         if query_filter is not None:
             search_kwargs["query_filter"] = query_filter
         # Qdrant 1.16 removed search(); keep compatibility with older supported clients.
@@ -118,6 +146,8 @@ class QdrantSemanticCache(CacheBackend):
         entry = self._entry_from_payload(payload)
         if entry is None:
             return None, score
+        if not self._fingerprint_matches(entry.request_fingerprint, request_fingerprint):
+            return None, None
         if entry.is_expired(time.time()):
             return None, score
 
@@ -135,13 +165,18 @@ class QdrantSemanticCache(CacheBackend):
         response: LLMResponse,
         *,
         model: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> None:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
             return
 
         await self._ensure_collection()
-        embedding = self._encoder.encode(query_text)
+        embedding = await encode_text_async(
+            self._encoder,
+            query_text,
+            expected_dimension=self._dimension,
+        )
         entry = CacheEntry(
             query=query_text,
             response=response,
@@ -151,6 +186,7 @@ class QdrantSemanticCache(CacheBackend):
             hit_count=0,
             model=model,
             key_version=self._config.key_version,
+            request_fingerprint=request_fingerprint,
         )
         payload = {
             "query": entry.query,
@@ -160,6 +196,7 @@ class QdrantSemanticCache(CacheBackend):
             "hit_count": entry.hit_count,
             "model": entry.model,
             "key_version": entry.key_version,
+            "request_fingerprint": entry.request_fingerprint,
         }
 
         await self._client.upsert(
@@ -222,6 +259,23 @@ class QdrantSemanticCache(CacheBackend):
     def stats(self) -> dict[str, int]:
         return {"total_vectors": self._total_vectors}
 
+    @staticmethod
+    def _extract_collection_dimension(collection_info: Any) -> int | None:
+        config = getattr(collection_info, "config", None)
+        params = getattr(config, "params", None)
+        vectors = getattr(params, "vectors", None)
+        if vectors is None:
+            return None
+        size = getattr(vectors, "size", None)
+        if isinstance(size, int):
+            return size
+        if isinstance(vectors, dict) and vectors:
+            first = next(iter(vectors.values()))
+            first_size = getattr(first, "size", None)
+            if isinstance(first_size, int):
+                return first_size
+        return None
+
     async def _ensure_collection(self) -> None:
         if self._collection_ready:
             return
@@ -237,6 +291,15 @@ class QdrantSemanticCache(CacheBackend):
                         distance=Distance.COSINE,
                     ),
                 )
+            elif hasattr(self._client, "get_collection"):
+                info = await self._client.get_collection(collection_name=self._collection_name)
+                existing_dim = self._extract_collection_dimension(info)
+                if existing_dim is not None and existing_dim != self._dimension:
+                    raise EmbeddingError(
+                        f"Qdrant collection '{self._collection_name}' has vector dimension "
+                        f"{existing_dim}, which is incompatible with encoder dimension "
+                        f"{self._dimension}"
+                    )
             self._total_vectors = await self._count_vectors()
             self._collection_ready = True
 
@@ -277,6 +340,7 @@ class QdrantSemanticCache(CacheBackend):
                 hit_count=int(payload.get("hit_count", 0)),
                 model=payload.get("model"),
                 key_version=str(payload.get("key_version", "v1")),
+                request_fingerprint=payload.get("request_fingerprint"),
             )
         except (KeyError, TypeError, ValueError):
             return None

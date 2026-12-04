@@ -9,7 +9,11 @@ from typing import Any
 import numpy as np
 
 from llm_cache_router.cache.base import CacheBackend
-from llm_cache_router.embeddings.encoder import EncoderProtocol, HashingEncoder, SentenceEncoder
+from llm_cache_router.embeddings.encoder import (
+    EncoderProtocol,
+    build_encoder,
+    encode_text_async,
+)
 from llm_cache_router.models import CacheConfig, CacheEntry, LLMResponse, Message
 
 faiss: Any
@@ -20,23 +24,25 @@ except ImportError:  # pragma: no cover
 
 
 class InMemorySemanticCache(CacheBackend):
-    def __init__(self, config: CacheConfig) -> None:
+    def __init__(
+        self,
+        config: CacheConfig,
+        *,
+        encoder: EncoderProtocol | None = None,
+    ) -> None:
         self._config = config
         self._lock = asyncio.Lock()
         self._entries: list[CacheEntry] = []
         self._faiss_index = None
         self._vectors: list[np.ndarray] = []
-        self._dimension = 384
         self._use_faiss = faiss is not None
 
-        self._encoder: EncoderProtocol
-        if config.embedding_model == "hash":
-            self._encoder = HashingEncoder(self._dimension)
-        else:
-            try:
-                self._encoder = SentenceEncoder(config.embedding_model)
-            except Exception:  # pragma: no cover
-                self._encoder = HashingEncoder(self._dimension)
+        self._encoder, self._dimension = build_encoder(
+            config.embedding_model,
+            embedding_dimension=config.embedding_dimension,
+            allow_hash_fallback=config.allow_hash_fallback,
+            encoder=encoder,
+        )
 
         if self._use_faiss:
             self._faiss_index = faiss.IndexFlatIP(self._dimension)
@@ -48,6 +54,7 @@ class InMemorySemanticCache(CacheBackend):
         messages: list[Message],
         *,
         model: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> tuple[CacheEntry | None, float | None]:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -55,7 +62,11 @@ class InMemorySemanticCache(CacheBackend):
         if not self._entries:
             return None, None
 
-        embedding = self._encoder.encode(query_text)
+        embedding = await encode_text_async(
+            self._encoder,
+            query_text,
+            expected_dimension=self._dimension,
+        )
         async with self._lock:
             now_ts = time.time()
             self._purge_expired(now_ts)
@@ -66,6 +77,7 @@ class InMemorySemanticCache(CacheBackend):
                 embedding,
                 model=model,
                 query_text=query_text,
+                request_fingerprint=request_fingerprint,
             )
             if idx < 0:
                 return None, None
@@ -82,11 +94,16 @@ class InMemorySemanticCache(CacheBackend):
         response: LLMResponse,
         *,
         model: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> None:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
             return
-        embedding = self._encoder.encode(query_text)
+        embedding = await encode_text_async(
+            self._encoder,
+            query_text,
+            expected_dimension=self._dimension,
+        )
         entry = CacheEntry(
             query=query_text,
             response=response,
@@ -96,6 +113,7 @@ class InMemorySemanticCache(CacheBackend):
             hit_count=0,
             model=model,
             key_version=self._config.key_version,
+            request_fingerprint=request_fingerprint,
         )
 
         async with self._lock:
@@ -134,10 +152,13 @@ class InMemorySemanticCache(CacheBackend):
         *,
         model: str | None,
         query_text: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> bool:
         if entry.key_version != self._config.key_version:
             return False
         if not self._model_matches(entry.model, model):
+            return False
+        if not self._fingerprint_matches(entry.request_fingerprint, request_fingerprint):
             return False
         if self._config.exact_match and query_text is not None and entry.query != query_text:
             return False
@@ -149,6 +170,7 @@ class InMemorySemanticCache(CacheBackend):
         *,
         model: str | None,
         query_text: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> tuple[float, int]:
         best_score = -1.0
         best_idx = -1
@@ -164,7 +186,12 @@ class InMemorySemanticCache(CacheBackend):
                 if idx < 0 or idx >= len(self._entries):
                     continue
                 entry = self._entries[idx]
-                if not self._entry_visible(entry, model=model, query_text=query_text):
+                if not self._entry_visible(
+                    entry,
+                    model=model,
+                    query_text=query_text,
+                    request_fingerprint=request_fingerprint,
+                ):
                     continue
                 score = float(raw_score)
                 if score > best_score:
@@ -176,7 +203,12 @@ class InMemorySemanticCache(CacheBackend):
         scores = matrix @ embedding
         for idx, score in enumerate(scores):
             entry = self._entries[idx]
-            if not self._entry_visible(entry, model=model, query_text=query_text):
+            if not self._entry_visible(
+                entry,
+                model=model,
+                query_text=query_text,
+                request_fingerprint=request_fingerprint,
+            ):
                 continue
             value = float(score)
             if value > best_score:

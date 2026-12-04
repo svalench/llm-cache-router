@@ -10,7 +10,7 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 class RetryConfig:
@@ -41,8 +41,11 @@ async def with_retry(
             return await fn()
         except config.retryable_exceptions as exc:
             last_exc = exc
+            retryable = getattr(exc, "retryable", None)
+            if retryable is False:
+                raise
             status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
-            if status is not None and status not in RETRYABLE_STATUS_CODES:
+            if retryable is None and status is not None and status not in RETRYABLE_STATUS_CODES:
                 raise
 
             if attempt == attempts - 1:
@@ -51,6 +54,9 @@ async def with_retry(
             delay = min(config.base_delay_sec * (2**attempt), config.max_delay_sec)
             if config.jitter:
                 delay += uniform(0, config.base_delay_sec)
+            retry_after = getattr(exc, "retry_after", None)
+            if isinstance(retry_after, (int, float)) and retry_after > 0:
+                delay = min(max(delay, float(retry_after)), config.max_delay_sec)
 
             logger.warning(
                 "Retrying %s after error: %s (attempt %d/%d, delay=%.2fs)",

@@ -33,6 +33,7 @@ class OpenAICompatibleProvider(OpenAIProvider):
     """
 
     _require_api_key = False
+    _supports_stream_options = False
 
     def __init__(self, config: ProviderConfig) -> None:
         if not config.base_url:

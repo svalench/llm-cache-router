@@ -3,6 +3,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from typing import NoReturn
 
 import httpx
 
@@ -20,7 +23,53 @@ class ProviderConfig:
 
 
 class ProviderError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.retryable = retryable
+
+
+def parse_retry_after(headers: httpx.Headers) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into delay seconds."""
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    raw = raw.strip()
+    try:
+        seconds = float(raw)
+        return seconds if seconds > 0 else None
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(raw)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=UTC)
+        delta = (target - datetime.now(UTC)).total_seconds()
+        return delta if delta > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def raise_provider_http_error(
+    provider_label: str,
+    response: httpx.Response,
+    body_text: str | None = None,
+) -> NoReturn:
+    """Raise a ProviderError carrying HTTP status_code and optional Retry-After."""
+    text = body_text if body_text is not None else response.text
+    raise ProviderError(
+        f"{provider_label} error: {response.status_code} {text}",
+        status_code=response.status_code,
+        retry_after=parse_retry_after(response.headers),
+    )
 
 
 class LLMProvider(ABC):

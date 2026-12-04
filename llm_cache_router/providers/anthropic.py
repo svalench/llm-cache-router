@@ -3,19 +3,60 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    LLMProvider,
+    ProviderConfig,
+    raise_provider_http_error,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
+
+# Anthropic Messages API requires max_tokens on every request.
+DEFAULT_MAX_TOKENS = 4096
 
 
 class AnthropicProvider(LLMProvider):
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
-        self._base_url = config.base_url or "https://api.anthropic.com/v1"
+        self._base_url = (config.base_url or "https://api.anthropic.com/v1").rstrip("/")
         if not config.api_key:
             raise ValueError("Anthropic api_key is required")
+
+    @staticmethod
+    def _build_payload(
+        messages: list[Message],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        *,
+        stream: bool = False,
+    ) -> dict[str, Any]:
+        system_parts: list[str] = []
+        converted_messages: list[dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                text = LLMProvider._extract_text_from_messages([msg])
+                if text:
+                    system_parts.append(text)
+                continue
+            converted_messages.append({"role": role, "content": content})
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": converted_messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        if stream:
+            payload["stream"] = True
+        return payload
 
     async def complete(
         self,
@@ -26,12 +67,13 @@ class AnthropicProvider(LLMProvider):
     ) -> LLMResponse:
         async def _call() -> LLMResponse:
             started = time.perf_counter()
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens or 512,
-            }
+            payload = self._build_payload(
+                messages=messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=False,
+            )
             response = await self._client.post(
                 f"{self._base_url}/messages",
                 headers={
@@ -41,7 +83,7 @@ class AnthropicProvider(LLMProvider):
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"Anthropic error: {response.status_code} {response.text}")
+                raise_provider_http_error("Anthropic", response)
             data = response.json()
             text_parts = [
                 item.get("text", "")
@@ -73,13 +115,13 @@ class AnthropicProvider(LLMProvider):
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens or 512,
-            "stream": True,
-        }
+        payload = self._build_payload(
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+        )
         input_tokens = 0
         output_tokens = 0
         final_emitted = False
@@ -93,10 +135,8 @@ class AnthropicProvider(LLMProvider):
             json=payload,
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Anthropic error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                body = (await response.aread()).decode(errors="ignore")
+                raise_provider_http_error("Anthropic", response, body_text=body)
             event_type = ""
             async for line in response.aiter_lines():
                 if not line:

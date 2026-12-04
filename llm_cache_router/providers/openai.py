@@ -3,11 +3,109 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncGenerator
+from typing import Any
+
+import httpx
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    LLMProvider,
+    ProviderConfig,
+    raise_provider_http_error,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
+
+
+async def iter_openai_sse_chunks(
+    response: httpx.Response,
+    provider_label: str,
+    model: str,
+) -> AsyncGenerator[LLMStreamChunk, None]:
+    """Parse OpenAI-format SSE lines, capturing trailing usage chunks without double-counting."""
+    input_tokens = 0
+    output_tokens = 0
+    saw_usage = False
+    pending_finish = False
+    last_finish_reason: str | None = None
+    final_emitted = False
+
+    async for line in response.aiter_lines():
+        if not line or not line.startswith("data: "):
+            continue
+        raw = line[6:].strip()
+        if raw == "[DONE]":
+            break
+        data = json.loads(raw)
+        usage = data.get("usage")
+        if isinstance(usage, dict) and usage:
+            input_tokens = int(usage.get("prompt_tokens", input_tokens))
+            output_tokens = int(usage.get("completion_tokens", output_tokens))
+            saw_usage = True
+
+        choices = data.get("choices", [])
+        if not choices:
+            if saw_usage and pending_finish and not final_emitted:
+                final_emitted = True
+                yield LLMStreamChunk(
+                    delta="",
+                    provider_used=provider_label,
+                    model_used=model,
+                    is_final=True,
+                    finish_reason=last_finish_reason or "stop",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                )
+            continue
+
+        choice = choices[0]
+        delta = choice.get("delta", {}).get("content", "") or ""
+        finish_reason = choice.get("finish_reason")
+        has_finish = finish_reason is not None
+        if has_finish:
+            last_finish_reason = str(finish_reason)
+
+        if has_finish and saw_usage and not final_emitted:
+            final_emitted = True
+            yield LLMStreamChunk(
+                delta=delta,
+                provider_used=provider_label,
+                model_used=model,
+                is_final=True,
+                finish_reason=last_finish_reason,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            continue
+
+        if has_finish:
+            pending_finish = True
+            if delta:
+                yield LLMStreamChunk(
+                    delta=delta,
+                    provider_used=provider_label,
+                    model_used=model,
+                    is_final=False,
+                )
+            continue
+
+        yield LLMStreamChunk(
+            delta=delta,
+            provider_used=provider_label,
+            model_used=model,
+            is_final=False,
+        )
+
+    if not final_emitted:
+        yield LLMStreamChunk(
+            delta="",
+            provider_used=provider_label,
+            model_used=model,
+            is_final=True,
+            finish_reason=last_finish_reason or "stop",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
 
 
 class OpenAIProvider(LLMProvider):
@@ -18,6 +116,7 @@ class OpenAIProvider(LLMProvider):
     """
 
     _require_api_key = True
+    _supports_stream_options = True
 
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
@@ -35,22 +134,67 @@ class OpenAIProvider(LLMProvider):
             return {"Authorization": f"Bearer {self.config.api_key}"}
         return {}
 
+    def _build_payload(
+        self,
+        *,
+        messages: list[Message],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        stream: bool,
+        extra_params: dict[str, Any],
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        max_completion_tokens = extra_params.get("max_completion_tokens")
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
+        elif max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        for key in (
+            "top_p",
+            "stop",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "n",
+            "response_format",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+        ):
+            value = extra_params.get(key)
+            if value is not None:
+                payload[key] = value
+
+        if stream:
+            payload["stream"] = True
+            if self._supports_stream_options:
+                payload["stream_options"] = {"include_usage": True}
+        return payload
+
     async def complete(
         self,
         messages: list[Message],
         model: str,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        **extra_params: Any,
     ) -> LLMResponse:
         async def _call() -> LLMResponse:
             started = time.perf_counter()
-            payload = {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-            }
-            if max_tokens is not None:
-                payload["max_tokens"] = max_tokens
+            payload = self._build_payload(
+                messages=messages,
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                stream=False,
+                extra_params=extra_params,
+            )
 
             response = await self._client.post(
                 f"{self._base_url}/chat/completions",
@@ -58,9 +202,9 @@ class OpenAIProvider(LLMProvider):
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"OpenAI error: {response.status_code} {response.text}")
+                raise_provider_http_error(self._provider_label, response)
             data = response.json()
-            choice = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]["message"].get("content") or ""
             usage = data.get("usage", {})
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
@@ -76,7 +220,7 @@ class OpenAIProvider(LLMProvider):
         return await with_retry(
             _call,
             config=self.config.retry,
-            operation_name=f"openai/{model}",
+            operation_name=f"{self._provider_label}/{model}",
         )
 
     async def stream(
@@ -85,18 +229,17 @@ class OpenAIProvider(LLMProvider):
         model: str,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        **extra_params: Any,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "stream": True,
-        }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
-        input_tokens = 0
-        output_tokens = 0
-        final_emitted = False
+        payload = self._build_payload(
+            messages=messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=True,
+            extra_params=extra_params,
+        )
+
         async with self._client.stream(
             "POST",
             f"{self._base_url}/chat/completions",
@@ -104,47 +247,10 @@ class OpenAIProvider(LLMProvider):
             json=payload,
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"{self._provider_label} error: {response.status_code} {body.decode(errors='ignore')}"
-                )
-            async for line in response.aiter_lines():
-                if not line or not line.startswith("data: "):
-                    continue
-                raw = line[6:].strip()
-                if raw == "[DONE]":
-                    break
-                data = json.loads(raw)
-                if data.get("usage"):
-                    usage = data["usage"]
-                    input_tokens = int(usage.get("prompt_tokens", input_tokens))
-                    output_tokens = int(usage.get("completion_tokens", output_tokens))
-                choices = data.get("choices", [])
-                if not choices:
-                    continue
-                choice = choices[0]
-                delta = choice.get("delta", {}).get("content", "") or ""
-                is_final = choice.get("finish_reason") is not None
-                chunk = LLMStreamChunk(
-                    delta=delta,
-                    provider_used=self._provider_label,
-                    model_used=model,
-                    is_final=is_final,
-                    input_tokens=input_tokens if is_final else None,
-                    output_tokens=output_tokens if is_final else None,
-                )
-                if is_final:
-                    final_emitted = True
+                body = (await response.aread()).decode(errors="ignore")
+                raise_provider_http_error(self._provider_label, response, body_text=body)
+            async for chunk in iter_openai_sse_chunks(response, self._provider_label, model):
                 yield chunk
-        if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used=self._provider_label,
-                model_used=model,
-                is_final=True,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
 
 
 register_provider("openai", OpenAIProvider)

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    LLMProvider,
+    ProviderConfig,
+    raise_provider_http_error,
+)
+from llm_cache_router.providers.openai import iter_openai_sse_chunks
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -17,7 +22,9 @@ class QwenProvider(LLMProvider):
 
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
-        self._base_url = config.base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        self._base_url = (
+            config.base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        ).rstrip("/")
         if not config.api_key:
             raise ValueError("Qwen api_key is required")
 
@@ -30,7 +37,7 @@ class QwenProvider(LLMProvider):
     ) -> LLMResponse:
         async def _call() -> LLMResponse:
             started = time.perf_counter()
-            payload = {
+            payload: dict[str, Any] = {
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
@@ -44,12 +51,12 @@ class QwenProvider(LLMProvider):
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"Qwen error: {response.status_code} {response.text}")
+                raise_provider_http_error("Qwen", response)
             data = response.json()
             usage = data.get("usage", {})
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
-                content=data["choices"][0]["message"]["content"],
+                content=data["choices"][0]["message"].get("content") or "",
                 provider_used="qwen",
                 model_used=model,
                 input_tokens=usage.get("prompt_tokens", 0),
@@ -71,17 +78,15 @@ class QwenProvider(LLMProvider):
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        input_tokens = 0
-        output_tokens = 0
-        final_emitted = False
         async with self._client.stream(
             "POST",
             f"{self._base_url}/chat/completions",
@@ -89,46 +94,10 @@ class QwenProvider(LLMProvider):
             json=payload,
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Qwen error: {response.status_code} {body.decode(errors='ignore')}"
-                )
-            async for line in response.aiter_lines():
-                if not line or not line.startswith("data: "):
-                    continue
-                raw = line[6:].strip()
-                if raw == "[DONE]":
-                    break
-                data = json.loads(raw)
-                if data.get("usage"):
-                    usage = data["usage"]
-                    input_tokens = int(usage.get("prompt_tokens", input_tokens))
-                    output_tokens = int(usage.get("completion_tokens", output_tokens))
-                choices = data.get("choices", [])
-                if not choices:
-                    continue
-                choice = choices[0]
-                delta = choice.get("delta", {}).get("content", "") or ""
-                is_final = choice.get("finish_reason") is not None
-                if is_final:
-                    final_emitted = True
-                yield LLMStreamChunk(
-                    delta=delta,
-                    provider_used="qwen",
-                    model_used=model,
-                    is_final=is_final,
-                    input_tokens=input_tokens if is_final else None,
-                    output_tokens=output_tokens if is_final else None,
-                )
-        if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used="qwen",
-                model_used=model,
-                is_final=True,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
+                body = (await response.aread()).decode(errors="ignore")
+                raise_provider_http_error("Qwen", response, body_text=body)
+            async for chunk in iter_openai_sse_chunks(response, "qwen", model):
+                yield chunk
 
 
 register_provider("qwen", QwenProvider)

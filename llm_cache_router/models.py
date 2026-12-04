@@ -42,6 +42,8 @@ class CacheConfig(BaseModel):
     exact_match: bool = False
     key_version: str = "v1"
     embedding_model: str = "all-MiniLM-L6-v2"
+    embedding_dimension: int | None = None
+    allow_hash_fallback: bool = False
     redis_url: str = "redis://localhost:6379/0"
     redis_namespace: str = "llm_cache_router"
     redis_command_timeout_sec: float = 1.5
@@ -76,6 +78,7 @@ class LLMStreamChunk(BaseModel):
     provider_used: str
     model_used: str
     is_final: bool = False
+    finish_reason: str | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
@@ -122,6 +125,7 @@ class CacheEntry(BaseModel):
     hit_count: int = 0
     model: str | None = None
     key_version: str = "v1"
+    request_fingerprint: str | None = None
 
     def is_expired(self, now_ts: float) -> bool:
         return now_ts > (self.created_at_ts + self.ttl)

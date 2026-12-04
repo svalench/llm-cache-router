@@ -6,7 +6,11 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    LLMProvider,
+    ProviderConfig,
+    raise_provider_http_error,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -14,7 +18,7 @@ from llm_cache_router.retry import with_retry
 class OllamaProvider(LLMProvider):
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
-        self._base_url = config.base_url or "http://localhost:11434"
+        self._base_url = (config.base_url or "http://localhost:11434").rstrip("/")
 
     async def complete(
         self,
@@ -36,7 +40,7 @@ class OllamaProvider(LLMProvider):
                 options["num_predict"] = max_tokens
             response = await self._client.post(f"{self._base_url}/api/chat", json=payload)
             if response.status_code >= 400:
-                raise ProviderError(f"Ollama error: {response.status_code} {response.text}")
+                raise_provider_http_error("Ollama", response)
             data = response.json()
             usage_prompt = int(data.get("prompt_eval_count", 0))
             usage_completion = int(data.get("eval_count", 0))
@@ -81,10 +85,8 @@ class OllamaProvider(LLMProvider):
             "POST", f"{self._base_url}/api/chat", json=payload
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Ollama error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                body = (await response.aread()).decode(errors="ignore")
+                raise_provider_http_error("Ollama", response, body_text=body)
 
             async for line in response.aiter_lines():
                 if not line:
