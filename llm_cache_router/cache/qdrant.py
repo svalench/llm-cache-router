@@ -82,6 +82,7 @@ class QdrantSemanticCache(CacheBackend):
         messages: list[Message],
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> tuple[CacheEntry | None, float | None]:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -97,7 +98,7 @@ class QdrantSemanticCache(CacheBackend):
             "with_payload": True,
             "score_threshold": self._config.threshold,
         }
-        query_filter = self._build_query_filter(model, query_text)
+        query_filter = self._build_query_filter(model, query_text, scope)
         if query_filter is not None:
             search_kwargs["query_filter"] = query_filter
         # Qdrant 1.16 removed search(); keep compatibility with older supported clients.
@@ -116,7 +117,13 @@ class QdrantSemanticCache(CacheBackend):
 
         payload = top.payload or {}
         entry = self._entry_from_payload(payload)
-        if entry is None:
+        if (
+            entry is None
+            or entry.scope != scope
+            or not self._model_matches(entry.model, model)
+            or entry.key_version != self._config.key_version
+            or (self._config.exact_match and entry.query != query_text)
+        ):
             return None, score
         if entry.is_expired(time.time()):
             return None, score
@@ -135,6 +142,7 @@ class QdrantSemanticCache(CacheBackend):
         response: LLMResponse,
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> None:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -144,13 +152,14 @@ class QdrantSemanticCache(CacheBackend):
         embedding = self._encoder.encode(query_text)
         entry = CacheEntry(
             query=query_text,
-            response=response,
+            response=response.model_copy(deep=True),
             embedding=embedding.tolist(),
             created_at_ts=time.time(),
             ttl=self._config.ttl,
             hit_count=0,
             model=model,
             key_version=self._config.key_version,
+            scope=scope,
         )
         payload = {
             "query": entry.query,
@@ -160,6 +169,7 @@ class QdrantSemanticCache(CacheBackend):
             "hit_count": entry.hit_count,
             "model": entry.model,
             "key_version": entry.key_version,
+            "scope": entry.scope,
         }
 
         await self._client.upsert(
@@ -277,11 +287,14 @@ class QdrantSemanticCache(CacheBackend):
                 hit_count=int(payload.get("hit_count", 0)),
                 model=payload.get("model"),
                 key_version=str(payload.get("key_version", "v1")),
+                scope=payload.get("scope", ""),
             )
         except (KeyError, TypeError, ValueError):
             return None
 
-    def _build_query_filter(self, model: str | None, query_text: str | None) -> Any | None:
+    def _build_query_filter(
+        self, model: str | None, query_text: str | None, scope: str
+    ) -> Any | None:
         if Filter is None or FieldCondition is None or MatchValue is None:
             return None
         must: list[Any] = [
@@ -290,6 +303,7 @@ class QdrantSemanticCache(CacheBackend):
                 match=MatchValue(value=self._config.key_version),
             )
         ]
+        must.append(FieldCondition(key="scope", match=MatchValue(value=scope)))
         if model is not None:
             must.append(
                 FieldCondition(

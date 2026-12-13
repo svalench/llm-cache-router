@@ -150,7 +150,7 @@ async def test_qdrant_cache_model_isolation(monkeypatch: pytest.MonkeyPatch) -> 
 
     original_build_filter = qdrant_module.QdrantSemanticCache._build_query_filter
 
-    def _fake_build_query_filter(self, model: str | None, query_text: str | None):
+    def _fake_build_query_filter(self, model: str | None, query_text: str | None, scope: str):
         del query_text
         if model is None:
             return None

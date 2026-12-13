@@ -15,6 +15,7 @@ class CacheBackend(ABC):
         messages: list[Message],
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> tuple[CacheEntry | None, float | None]:
         raise NotImplementedError
 
@@ -25,6 +26,7 @@ class CacheBackend(ABC):
         response: LLMResponse,
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> None:
         raise NotImplementedError
 

@@ -64,6 +64,7 @@ class RedisSemanticCache(CacheBackend):
         messages: list[Message],
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> tuple[CacheEntry | None, float | None]:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -88,7 +89,7 @@ class RedisSemanticCache(CacheBackend):
                 continue
             payload = json.loads(raw)
             entry = self._entry_from_payload(payload)
-            if entry.key_version != self._config.key_version:
+            if entry.scope != scope or entry.key_version != self._config.key_version:
                 continue
             if not self._model_matches(entry.model, model):
                 continue
@@ -122,6 +123,7 @@ class RedisSemanticCache(CacheBackend):
         response: LLMResponse,
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> None:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -130,13 +132,14 @@ class RedisSemanticCache(CacheBackend):
         now_ts = time.time()
         entry = CacheEntry(
             query=query_text,
-            response=response,
+            response=response.model_copy(deep=True),
             embedding=self._encoder.encode(query_text).tolist(),
             created_at_ts=now_ts,
             ttl=self._config.ttl,
             hit_count=0,
             model=model,
             key_version=self._config.key_version,
+            scope=scope,
         )
         await self._persist_entry(entry, refresh_score=True)
         await self._trim_max_entries()
@@ -196,6 +199,7 @@ class RedisSemanticCache(CacheBackend):
             "hit_count": entry.hit_count,
             "model": entry.model,
             "key_version": entry.key_version,
+            "scope": entry.scope,
             "response": entry.response.model_dump(),
         }
         await self._redis_call("set", key, json.dumps(payload), ex=entry.ttl)
@@ -207,7 +211,9 @@ class RedisSemanticCache(CacheBackend):
                 await self._redis_call("zadd", self._index_key, {entry_id: entry.created_at_ts})
 
     def _entry_id(self, entry: CacheEntry) -> str:
-        identity = json.dumps([entry.key_version, entry.model, entry.query], ensure_ascii=False)
+        identity = json.dumps(
+            [entry.key_version, entry.model, entry.scope, entry.query], ensure_ascii=False
+        )
         return str(uuid.uuid5(uuid.NAMESPACE_DNS, identity))
 
     def _entry_key(self, entry_id: str) -> str:
@@ -229,6 +235,7 @@ class RedisSemanticCache(CacheBackend):
             hit_count=int(payload.get("hit_count", 0)),
             model=payload.get("model"),
             key_version=str(payload.get("key_version", "v1")),
+            scope=payload.get("scope", ""),
         )
 
     @staticmethod

@@ -6,7 +6,12 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    IncompleteStreamError,
+    LLMProvider,
+    ProviderConfig,
+    ProviderError,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -37,11 +42,12 @@ class GeminiProvider(LLMProvider):
                 generation_cfg["maxOutputTokens"] = max_tokens
 
             response = await self._client.post(
-                f"{self._base_url}/models/{model}:generateContent?key={self.config.api_key}",
+                f"{self._base_url}/models/{model}:generateContent",
+                headers={"x-goog-api-key": self.config.api_key or ""},
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"Gemini error: {response.status_code} {response.text}")
+                raise ProviderError.http(self.config.name, response.status_code)
             data = response.json()
             candidate = data["candidates"][0]["content"]["parts"][0]["text"]
             usage = data.get("usageMetadata", {})
@@ -78,19 +84,15 @@ class GeminiProvider(LLMProvider):
         if max_tokens is not None:
             generation_cfg["maxOutputTokens"] = max_tokens
 
-        url = (
-            f"{self._base_url}/models/{model}:streamGenerateContent"
-            f"?alt=sse&key={self.config.api_key}"
-        )
+        url = f"{self._base_url}/models/{model}:streamGenerateContent?alt=sse"
         input_tokens = 0
         output_tokens = 0
         final_emitted = False
-        async with self._client.stream("POST", url, json=payload) as response:
+        async with self._client.stream(
+            "POST", url, headers={"x-goog-api-key": self.config.api_key or ""}, json=payload
+        ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Gemini error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                raise ProviderError.http(self.config.name, response.status_code)
 
             async for line in response.aiter_lines():
                 if not line or not line.startswith("data: "):
@@ -127,14 +129,7 @@ class GeminiProvider(LLMProvider):
                 )
 
         if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used="gemini",
-                model_used=model,
-                is_final=True,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
+            raise IncompleteStreamError("Missing completion signal")
 
 
 register_provider("gemini", GeminiProvider)

@@ -20,7 +20,17 @@ class ProviderConfig:
 
 
 class ProviderError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+    @classmethod
+    def http(cls, provider: str, status: int) -> ProviderError:
+        return cls(f"{provider} error: HTTP {status}", status)
+
+
+class IncompleteStreamError(ProviderError):
+    """The transport closed without a provider completion signal."""
 
 
 class LLMProvider(ABC):

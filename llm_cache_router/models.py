@@ -54,8 +54,8 @@ class CacheConfig(BaseModel):
 
 
 class TokenUsage(BaseModel):
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
 
 
 class LLMResponse(BaseModel):
@@ -66,6 +66,7 @@ class LLMResponse(BaseModel):
     cache_similarity: float | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    cost_known: bool = True
     cost_usd: float = 0.0
     latency_ms: int = 0
     raw: dict[str, Any] | None = None
@@ -78,6 +79,7 @@ class LLMStreamChunk(BaseModel):
     is_final: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cost_known: bool = True
     cost_usd: float | None = None
     cache_hit: bool = False
     cache_similarity: float | None = None
@@ -114,6 +116,7 @@ class RouterStats(BaseModel):
 
 
 class CacheEntry(BaseModel):
+    scope: str = ""
     query: str
     response: LLMResponse
     embedding: list[float]

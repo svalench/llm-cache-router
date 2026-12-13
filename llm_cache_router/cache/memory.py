@@ -48,6 +48,7 @@ class InMemorySemanticCache(CacheBackend):
         messages: list[Message],
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> tuple[CacheEntry | None, float | None]:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -65,6 +66,7 @@ class InMemorySemanticCache(CacheBackend):
             score, idx = self._search_top1(
                 embedding,
                 model=model,
+                scope=scope,
                 query_text=query_text,
             )
             if idx < 0:
@@ -82,6 +84,7 @@ class InMemorySemanticCache(CacheBackend):
         response: LLMResponse,
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> None:
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
@@ -89,13 +92,14 @@ class InMemorySemanticCache(CacheBackend):
         embedding = self._encoder.encode(query_text)
         entry = CacheEntry(
             query=query_text,
-            response=response,
+            response=response.model_copy(deep=True),
             embedding=embedding.tolist(),
             created_at_ts=time.time(),
             ttl=self._config.ttl,
             hit_count=0,
             model=model,
             key_version=self._config.key_version,
+            scope=scope,
         )
 
         async with self._lock:
@@ -133,9 +137,10 @@ class InMemorySemanticCache(CacheBackend):
         entry: CacheEntry,
         *,
         model: str | None,
+        scope: str,
         query_text: str | None = None,
     ) -> bool:
-        if entry.key_version != self._config.key_version:
+        if entry.scope != scope or entry.key_version != self._config.key_version:
             return False
         if not self._model_matches(entry.model, model):
             return False
@@ -148,6 +153,7 @@ class InMemorySemanticCache(CacheBackend):
         embedding: np.ndarray,
         *,
         model: str | None,
+        scope: str,
         query_text: str | None = None,
     ) -> tuple[float, int]:
         best_score = -1.0
@@ -164,7 +170,7 @@ class InMemorySemanticCache(CacheBackend):
                 if idx < 0 or idx >= len(self._entries):
                     continue
                 entry = self._entries[idx]
-                if not self._entry_visible(entry, model=model, query_text=query_text):
+                if not self._entry_visible(entry, model=model, scope=scope, query_text=query_text):
                     continue
                 score = float(raw_score)
                 if score > best_score:
@@ -176,7 +182,7 @@ class InMemorySemanticCache(CacheBackend):
         scores = matrix @ embedding
         for idx, score in enumerate(scores):
             entry = self._entries[idx]
-            if not self._entry_visible(entry, model=model, query_text=query_text):
+            if not self._entry_visible(entry, model=model, scope=scope, query_text=query_text):
                 continue
             value = float(score)
             if value > best_score:

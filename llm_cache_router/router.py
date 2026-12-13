@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 import llm_cache_router.providers  # noqa: F401
@@ -10,7 +13,7 @@ from llm_cache_router.cache.base import CacheBackend
 from llm_cache_router.cache.memory import InMemorySemanticCache
 from llm_cache_router.cache.qdrant import QdrantSemanticCache
 from llm_cache_router.cache.redis import RedisSemanticCache
-from llm_cache_router.cost.tracker import CostTracker
+from llm_cache_router.cost.tracker import BudgetExceededError, CostTracker
 from llm_cache_router.models import (
     CacheConfig,
     LLMResponse,
@@ -22,7 +25,8 @@ from llm_cache_router.models import (
     TokenUsage,
     WarmupEntry,
 )
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig
+from llm_cache_router.pricing.manager import get_pricing_manager
+from llm_cache_router.providers.base import IncompleteStreamError, LLMProvider, ProviderConfig
 from llm_cache_router.providers.registry import get_provider_class
 from llm_cache_router.retry import RetryConfig
 from llm_cache_router.strategies.cheapest import CheapestFirstStrategy
@@ -45,7 +49,8 @@ class LLMRouter:
         self._provider_settings = providers
         self._providers = self._build_providers(providers)
         self._model_to_provider_names = self._build_model_index(providers)
-        self._cache: CacheBackend = self._build_cache(cache or CacheConfig())
+        self._config = cache or CacheConfig()
+        self._cache: CacheBackend = self._build_cache(self._config)
         self._cost_tracker = CostTracker(budget=budget)
 
         self._strategy_type = strategy
@@ -77,6 +82,37 @@ class LLMRouter:
         del exc_type, exc_val, exc_tb
         await self.close()
 
+    def _scope(self, messages: list[Message], temperature: float, max_tokens: int | None) -> str:
+        # Keep history and non-text messages strictly separated even in semantic mode.
+        context = [dict(msg) for msg in messages]
+        if (
+            context
+            and not self._config.exact_match
+            and context[-1].get("role") == "user"
+            and isinstance(context[-1].get("content"), str)
+        ):
+            context[-1].pop("content")
+        material = [
+            context,
+            float(temperature),
+            max_tokens,
+            self._config.embedding_model,
+            self._config.exact_match,
+            self._strategy_type,
+            self._fallback.chain,
+            {k: v.get("base_url") for k, v in self._provider_settings.items()},
+        ]
+        return hashlib.sha256(
+            json.dumps(material, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+        ).hexdigest()
+
+    def _limit(self, max_tokens: int | None) -> int | None:
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
+        if self._cost_tracker.budget and max_tokens is None:
+            return 1024
+        return max_tokens
+
     async def complete(
         self,
         messages: list[Message],
@@ -84,51 +120,55 @@ class LLMRouter:
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> LLMResponse:
+        max_tokens = self._limit(max_tokens)
+        scope = self._scope(messages, temperature, max_tokens)
         await self._increment_total_requests()
-
-        cache_entry, similarity = await self._cache.get(messages, model=model)
-        if cache_entry is not None:
-            await self._record_cache_hit(cache_entry.response.cost_usd)
-            cached = cache_entry.response.model_copy(deep=True)
+        entry, similarity = await self._cache.get(messages, model=model, scope=scope)
+        if entry is not None:
+            await self._record_cache_hit(entry.response.cost_usd)
+            cached = entry.response.model_copy(deep=True)
             cached.cache_hit = True
             cached.cache_similarity = similarity
+            cached.cost_usd = 0
             return cached
         await self._record_cache_miss()
+        selected = await self._select_provider_model(model)
 
-        provider_model_key = await self._select_provider_model(model=model)
+        async def call(key: str) -> LLMResponse:
+            provider, actual = self._split_provider_model(key, model)
+            with self._cost_tracker.reserve(provider, actual, messages, max_tokens) as estimate:
+                response = await self._call_provider(key, model, messages, temperature, max_tokens)
+                await self._account(response, estimate)
+            return response
+
         if self._strategy_type == RoutingStrategy.FALLBACK_CHAIN:
-            response = await self._fallback.execute(
-                lambda pm: self._call_provider(
-                    provider_model_key=pm,
-                    model=model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-            )
+            response = await self._fallback.execute(call)
         else:
-            response = await self._call_provider(
-                provider_model_key=provider_model_key,
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
-
+            response = await call(selected)
         response.cache_hit = False
-        usage = TokenUsage(input_tokens=response.input_tokens, output_tokens=response.output_tokens)
-        provider_name, model_name = self._split_provider_model(
-            response.provider_used, response.model_used
-        )
-        response.cost_usd = await self._cost_tracker.record(provider_name, model_name, usage)
-        await self._record_total_cost(response.cost_usd)
-        await self._record_usage(provider_name, model_name, response)
-
         if self._strategy_type == RoutingStrategy.FASTEST_FIRST:
-            self._fastest.observe(f"{provider_name}/{model_name}", response.latency_ms)
-
-        await self._cache.set(messages, response, model=model)
+            self._fastest.observe(
+                f"{response.provider_used}/{response.model_used}", response.latency_ms
+            )
+        await self._cache.set(messages, response, model=model, scope=scope)
         return response
+
+    async def _account(self, response: LLMResponse, estimate: TokenUsage | None) -> None:
+        provider, model = response.provider_used, response.model_used
+        usage = TokenUsage(input_tokens=response.input_tokens, output_tokens=response.output_tokens)
+        price = get_pricing_manager().get_or_none(f"{provider}/{model}")
+        missing = not (usage.input_tokens or usage.output_tokens)
+        response.cost_known = price is not None and (not missing or not any(price.values()))
+        if missing and estimate is not None:
+            usage = estimate
+        try:
+            response.cost_usd = await self._cost_tracker.record(provider, model, usage)
+        except BudgetExceededError:
+            response.cost_usd = self._cost_tracker._calculate(provider, model, usage)
+            raise
+        finally:
+            await self._record_total_cost(response.cost_usd)
+            await self._record_usage(provider, model, response)
 
     async def stream(
         self,
@@ -137,15 +177,16 @@ class LLMRouter:
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
+        max_tokens = self._limit(max_tokens)
+        scope = self._scope(messages, temperature, max_tokens)
         await self._increment_total_requests()
-
-        cache_entry, similarity = await self._cache.get(messages, model=model)
-        if cache_entry is not None:
-            await self._record_cache_hit(cache_entry.response.cost_usd)
+        entry, similarity = await self._cache.get(messages, model=model, scope=scope)
+        if entry is not None:
+            await self._record_cache_hit(entry.response.cost_usd)
             yield LLMStreamChunk(
-                delta=cache_entry.response.content,
-                provider_used=cache_entry.response.provider_used,
-                model_used=cache_entry.response.model_used,
+                delta=entry.response.content,
+                provider_used=entry.response.provider_used,
+                model_used=entry.response.model_used,
                 is_final=True,
                 cache_hit=True,
                 cache_similarity=similarity,
@@ -153,51 +194,51 @@ class LLMRouter:
             )
             return
         await self._record_cache_miss()
-
-        if self._strategy_type == RoutingStrategy.FALLBACK_CHAIN:
-            last_exc: Exception | None = None
-            for provider_model_key in self._fallback.chain:
-                provider_name, model_name = self._split_provider_model(
-                    provider_model_key, fallback_model=model
-                )
-                provider = self._providers.get(provider_name)
-                if provider is None:
-                    continue
-                try:
-                    async for chunk in self._stream_from_provider(
-                        provider=provider,
-                        provider_name=provider_name,
-                        model_name=model_name,
-                        cache_model=model,
+        chain = (
+            self._fallback.chain
+            if self._strategy_type == RoutingStrategy.FALLBACK_CHAIN
+            else [await self._select_provider_model(model)]
+        )
+        for index, key in enumerate(chain):
+            name, actual = self._split_provider_model(key, model)
+            emitted = False
+            try:
+                with self._cost_tracker.reserve(name, actual, messages, max_tokens) as estimate:
+                    parts: list[str] = []
+                    stream = self._providers[name].stream(
                         messages=messages,
+                        model=actual,
                         temperature=temperature,
                         max_tokens=max_tokens,
-                    ):
-                        yield chunk
-                    return
-                except Exception as exc:  # noqa: BLE001
-                    last_exc = exc
-                    logger.warning("Stream fallback: %s failed: %s", provider_model_key, exc)
-                    continue
-            if last_exc is not None:
-                raise last_exc
-            raise RuntimeError("No available providers in fallback chain")
-
-        provider_model_key = await self._select_provider_model(model=model)
-        provider_name, model_name = self._split_provider_model(
-            provider_model_key, fallback_model=model
-        )
-        provider = self._providers[provider_name]
-        async for chunk in self._stream_from_provider(
-            provider=provider,
-            provider_name=provider_name,
-            model_name=model_name,
-            cache_model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        ):
-            yield chunk
+                    )
+                    async with aclosing(stream):
+                        async for chunk in stream:
+                            chunk.provider_used = name
+                            chunk.model_used = actual
+                            parts.append(chunk.delta)
+                            emitted = True
+                            if chunk.is_final:
+                                result = LLMResponse(
+                                    content="".join(parts),
+                                    provider_used=name,
+                                    model_used=actual,
+                                    input_tokens=chunk.input_tokens or 0,
+                                    output_tokens=chunk.output_tokens or 0,
+                                )
+                                await self._account(result, estimate)
+                                chunk.cost_usd = result.cost_usd
+                                chunk.cost_known = result.cost_known
+                                await self._cache.set(messages, result, model=model, scope=scope)
+                                yield chunk
+                                return
+                            yield chunk
+                    raise IncompleteStreamError("Provider stream ended without a final chunk")
+            except BudgetExceededError:
+                raise
+            except Exception:
+                if emitted or index == len(chain) - 1:
+                    raise
+        raise RuntimeError("No available providers in fallback chain")
 
     def stats(self) -> RouterStats:
         total = self._total_requests or 1
@@ -271,7 +312,13 @@ class LLMRouter:
         async def _warm_one(entry: WarmupEntry) -> None:
             async with semaphore:
                 if skip_cached:
-                    cached, _ = await self._cache.get(entry.messages, model=entry.model)
+                    cached, _ = await self._cache.get(
+                        entry.messages,
+                        model=entry.model,
+                        scope=self._scope(
+                            entry.messages, entry.temperature, self._limit(entry.max_tokens)
+                        ),
+                    )
                     if cached is not None:
                         results["skipped"] += 1
                         return
@@ -283,8 +330,7 @@ class LLMRouter:
                         max_tokens=entry.max_tokens,
                     )
                     results["warmed"] += 1
-                    first_content = entry.messages[0].get("content", "") if entry.messages else ""
-                    logger.info("Cache warmed: %s", first_content[:60])
+                    logger.info("Cache warmed for %s", entry.model)
                 except Exception as exc:  # noqa: BLE001
                     results["failed"] += 1
                     logger.warning("Warmup failed for entry: %s", exc)
@@ -379,71 +425,6 @@ class LLMRouter:
         response.provider_used = provider_name
         response.model_used = model_name
         return response
-
-    async def _stream_from_provider(
-        self,
-        provider: LLMProvider,
-        provider_name: str,
-        model_name: str,
-        cache_model: str,
-        messages: list[Message],
-        temperature: float,
-        max_tokens: int | None,
-    ) -> AsyncGenerator[LLMStreamChunk, None]:
-        full_content = ""
-        final_recorded = False
-        async for chunk in provider.stream(
-            messages=messages,
-            model=model_name,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        ):
-            chunk.provider_used = provider_name
-            chunk.model_used = model_name
-            full_content += chunk.delta
-
-            if chunk.is_final and not final_recorded:
-                full_response = LLMResponse(
-                    content=full_content,
-                    provider_used=provider_name,
-                    model_used=model_name,
-                    cache_hit=False,
-                    input_tokens=chunk.input_tokens or 0,
-                    output_tokens=chunk.output_tokens or 0,
-                )
-                usage = TokenUsage(
-                    input_tokens=full_response.input_tokens,
-                    output_tokens=full_response.output_tokens,
-                )
-                full_response.cost_usd = await self._cost_tracker.record(
-                    provider_name, model_name, usage
-                )
-                await self._record_total_cost(full_response.cost_usd)
-                await self._record_usage(provider_name, model_name, full_response)
-                chunk.cost_usd = full_response.cost_usd
-                await self._cache.set(messages, full_response, model=cache_model)
-                final_recorded = True
-
-            yield chunk
-
-        if not final_recorded:
-            full_response = LLMResponse(
-                content=full_content,
-                provider_used=provider_name,
-                model_used=model_name,
-                cache_hit=False,
-                input_tokens=0,
-                output_tokens=0,
-            )
-            await self._record_usage(provider_name, model_name, full_response)
-            await self._cache.set(messages, full_response, model=cache_model)
-            yield LLMStreamChunk(
-                delta="",
-                provider_used=provider_name,
-                model_used=model_name,
-                is_final=True,
-                cost_usd=full_response.cost_usd,
-            )
 
     async def _record_usage(
         self, provider_name: str, model_name: str, response: LLMResponse

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
-from llm_cache_router.models import TokenUsage
+from llm_cache_router.models import Message, TokenUsage
 from llm_cache_router.pricing.manager import get_pricing_manager
 
 
@@ -13,13 +17,46 @@ class BudgetExceededError(RuntimeError):
 
 class CostTracker:
     def __init__(self, budget: dict | None = None) -> None:
-        self.budget = budget or {}
+        self.budget = dict(budget or {})
+        self._reserved = 0.0
+        for key, amount in self.budget.items():
+            if (
+                key not in ("daily_usd", "monthly_usd")
+                or not math.isfinite(float(amount))
+                or float(amount) < 0
+            ):
+                raise ValueError(f"Invalid budget: {key}")
         self._daily_spend = 0.0
         self._monthly_spend = 0.0
         self._total_spend = 0.0
         self._reset_at = datetime.now(UTC).date()
         self._month_reset_at = datetime.now(UTC).strftime("%Y-%m")
         self._lock = asyncio.Lock()
+
+    @contextmanager
+    def reserve(
+        self, provider: str, model: str, messages: list[Message], max_tokens: int | None
+    ) -> Iterator[TokenUsage | None]:
+        """Reserve synchronously on the router's event loop, including parallel requests."""
+        if not self.budget:
+            yield None
+            return
+        self._check_reset()
+        if get_pricing_manager().get_or_none(f"{provider}/{model}") is None:
+            raise BudgetExceededError("Cannot enforce a budget without model pricing")
+        estimate = TokenUsage(
+            input_tokens=len(json.dumps(messages, ensure_ascii=False).encode()) + 16,
+            output_tokens=max_tokens if max_tokens is not None else 1024,
+        )
+        amount = self._calculate(provider, model, estimate)
+        for key, spent in (("daily_usd", self._daily_spend), ("monthly_usd", self._monthly_spend)):
+            if key in self.budget and spent + self._reserved + amount > float(self.budget[key]):
+                raise BudgetExceededError(f"Estimated request exceeds {key}")
+        self._reserved += amount
+        try:
+            yield estimate
+        finally:
+            self._reserved = max(0.0, self._reserved - amount)
 
     async def record(self, provider: str, model: str, usage: TokenUsage) -> float:
         return await self._record_async(provider, model, usage)

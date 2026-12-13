@@ -71,7 +71,8 @@ class PricingManager:
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError("Remote pricing payload must be an object")
-            data = _normalize_payload(payload)
+            data = self._load_bundled()
+            data.update(_normalize_payload(payload))
             data.update(self._pricing_override)
             self._data = data
             self._loaded_at = time.monotonic()

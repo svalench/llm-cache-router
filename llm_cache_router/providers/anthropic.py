@@ -5,7 +5,12 @@ import time
 from collections.abc import AsyncGenerator
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    IncompleteStreamError,
+    LLMProvider,
+    ProviderConfig,
+    ProviderError,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -41,7 +46,7 @@ class AnthropicProvider(LLMProvider):
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"Anthropic error: {response.status_code} {response.text}")
+                raise ProviderError.http(self.config.name, response.status_code)
             data = response.json()
             text_parts = [
                 item.get("text", "")
@@ -93,10 +98,7 @@ class AnthropicProvider(LLMProvider):
             json=payload,
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Anthropic error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                raise ProviderError.http(self.config.name, response.status_code)
             event_type = ""
             async for line in response.aiter_lines():
                 if not line:
@@ -133,14 +135,7 @@ class AnthropicProvider(LLMProvider):
                         output_tokens=output_tokens,
                     )
         if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used="anthropic",
-                model_used=model,
-                is_final=True,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
+            raise IncompleteStreamError("Missing completion signal")
 
 
 register_provider("anthropic", AnthropicProvider)
