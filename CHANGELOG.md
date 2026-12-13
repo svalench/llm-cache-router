@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional SQLite budget and latency state, OpenTelemetry hooks and async Django middleware.
 
 ### Fixed
+- Refresh locked certifi, filelock, opentelemetry-api and setuptools versions and update the setuptools build requirement.
 - Cache keys bind generation parameters and conversation history. Incomplete streams no longer create cache hits. Stream retry and fallback stop after the first output.
 - Budget admission accounts for concurrent requests, missing prices and MiniMax-M2.5. HTTP errors preserve status for retry decisions.
 - Exact memory and Redis lookups bypass embedding and candidate scans. Semantic encoders load lazily off the event loop and use the actual vector size.

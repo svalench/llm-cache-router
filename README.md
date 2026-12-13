@@ -542,6 +542,8 @@ Code quality is enforced in CI via:
 
 Tests use fake providers/clients and block outbound connections. They do not validate live provider APIs, semantic-model quality, or real Redis/Qdrant services. For a smaller test setup without PyTorch/model dependencies, see [CONTRIBUTING.md](CONTRIBUTING.md#lightweight-offline-unit-tests).
 
+For an installed-wheel integration run, install the gateway and redis extras plus the OpenAI SDK. With redis-server on PATH, run `python -I tests/smoke_gateway.py`. It starts temporary loopback services and uses a synthetic upstream.
+
 ## Roadmap
 
 - **v1.0** — LLM-verified cache hits (cheap re-check of semantic matches on a mini model); pluggable pricing providers.

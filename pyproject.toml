@@ -84,7 +84,7 @@ Documentation = "https://github.com/svalench/llm-cache-router#readme"
 llm-cache-router = "llm_cache_router.cli:main"
 
 [build-system]
-requires = ["setuptools>=83", "wheel"]
+requires = ["setuptools>=84.1.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
