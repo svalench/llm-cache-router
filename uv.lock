@@ -1127,12 +1127,14 @@ dependencies = [
 all = [
     { name = "faiss-cpu" },
     { name = "fastapi" },
+    { name = "pyyaml" },
     { name = "qdrant-client" },
     { name = "redis" },
     { name = "sentence-transformers" },
     { name = "starlette" },
     { name = "torch" },
     { name = "transformers" },
+    { name = "uvicorn" },
 ]
 dev = [
     { name = "build" },
@@ -1146,6 +1148,12 @@ dev = [
 fastapi = [
     { name = "fastapi" },
     { name = "starlette" },
+]
+gateway = [
+    { name = "fastapi" },
+    { name = "pyyaml" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 qdrant = [
     { name = "qdrant-client" },
@@ -1166,13 +1174,15 @@ requires-dist = [
     { name = "faiss-cpu", marker = "extra == 'semantic'", specifier = ">=1.8" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.111" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "llm-cache-router", extras = ["redis", "qdrant", "fastapi", "semantic"], marker = "extra == 'all'" },
+    { name = "llm-cache-router", extras = ["fastapi"], marker = "extra == 'gateway'" },
+    { name = "llm-cache-router", extras = ["redis", "qdrant", "fastapi", "semantic", "gateway"], marker = "extra == 'all'" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "pyyaml", marker = "extra == 'gateway'", specifier = ">=6.0.2" },
     { name = "qdrant-client", marker = "extra == 'qdrant'", specifier = ">=1.9" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
@@ -1181,8 +1191,9 @@ requires-dist = [
     { name = "torch", marker = "extra == 'semantic'", specifier = ">=2.13.0" },
     { name = "transformers", marker = "extra == 'semantic'", specifier = ">=5.10.0" },
     { name = "twine", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "uvicorn", marker = "extra == 'gateway'", specifier = ">=0.30" },
 ]
-provides-extras = ["semantic", "redis", "qdrant", "fastapi", "dev", "all"]
+provides-extras = ["semantic", "redis", "qdrant", "fastapi", "gateway", "dev", "all"]
 
 [[package]]
 name = "markdown-it-py"
@@ -2996,6 +3007,19 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63", size = 458972, upload-time = "2026-09-15T19:29:36.253Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
+]
+
+[[package]]
+name = "uvicorn"
+version = "0.56.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "click" },
+    { name = "h11" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b5/ed/e5edf642fd8ce51f4695d71ce6ac8a3396bf04ddc0c58fa1e88979096117/uvicorn-0.56.0.tar.gz", hash = "sha256:060a22a20146effda0dc29a84b500504a5645f357b796f2e53c075b39c3ca440", size = 116944, upload-time = "2026-12-07T13:56:52.882Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/89/03/e02c59c64b5e225d7a277e10586ac3e60ddb3c9ee839ce201313520d914a/uvicorn-0.56.0-py3-none-any.whl", hash = "sha256:978b4f27e7959078085df9213cc290aa1e3eb03de47dbee9dc3522dbd861827d", size = 88595, upload-time = "2026-12-07T13:56:51.747Z" },
 ]
 
 [[package]]
