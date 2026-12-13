@@ -15,6 +15,7 @@ class CacheBackend(ABC):
         messages: list[Message],
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> tuple[CacheEntry | None, float | None]:
         raise NotImplementedError
 
@@ -25,6 +26,7 @@ class CacheBackend(ABC):
         response: LLMResponse,
         *,
         model: str | None = None,
+        scope: str = "",
     ) -> None:
         raise NotImplementedError
 
@@ -123,6 +125,12 @@ class CacheBackend(ABC):
             suffix = " [" + ",".join(media_hashes) + "]"
             combined = (combined + suffix) if combined else suffix.strip()
         return combined
+
+    @classmethod
+    def _embedding_text(cls, messages: list[Message]) -> str:
+        # The router already binds history into scope. Preserve the final question
+        # when a long history would otherwise exhaust the encoder token limit.
+        return cls._messages_to_text(messages[-1:])
 
     @classmethod
     def _messages_to_text(cls, messages: list[Message]) -> str:

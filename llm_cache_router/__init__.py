@@ -6,6 +6,7 @@ from llm_cache_router.models import (
     RoutingStrategy,
 )
 from llm_cache_router.router import LLMRouter
+from llm_cache_router.strategies.smart import Optimization, RouteDecision
 
 try:
     from llm_cache_router.middleware.fastapi import (
@@ -29,6 +30,8 @@ except ImportError:
 
 __all__ = [
     "LLMRouter",
+    "Optimization",
+    "RouteDecision",
     "CacheConfig",
     "RoutingStrategy",
     "LLMResponse",

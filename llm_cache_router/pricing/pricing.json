@@ -1,7 +1,8 @@
 {
   "_meta": {
     "updated_at": "2026-04-21",
-    "source": "https://raw.githubusercontent.com/svalench/llm-cache-router/main/llm_cache_router/pricing/pricing.json"
+    "source": "https://raw.githubusercontent.com/svalench/llm-cache-router/main/llm_cache_router/pricing/pricing.json",
+    "minimax_reference": "https://vercel.com/ai-gateway/models/minimax/minimax-m2.5"
   },
   "openai/gpt-4o": {
     "input": 2.5,
@@ -22,5 +23,9 @@
   "ollama/llama3.2": {
     "input": 0.0,
     "output": 0.0
+  },
+  "minimax/MiniMax-M2.5": {
+    "input": 0.3,
+    "output": 1.2
   }
 }

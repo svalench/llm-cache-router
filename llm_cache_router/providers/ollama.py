@@ -6,7 +6,12 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    IncompleteStreamError,
+    LLMProvider,
+    ProviderConfig,
+    ProviderError,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -36,7 +41,7 @@ class OllamaProvider(LLMProvider):
                 options["num_predict"] = max_tokens
             response = await self._client.post(f"{self._base_url}/api/chat", json=payload)
             if response.status_code >= 400:
-                raise ProviderError(f"Ollama error: {response.status_code} {response.text}")
+                raise ProviderError.http(self.config.name, response.status_code)
             data = response.json()
             usage_prompt = int(data.get("prompt_eval_count", 0))
             usage_completion = int(data.get("eval_count", 0))
@@ -49,6 +54,7 @@ class OllamaProvider(LLMProvider):
                 output_tokens=usage_completion,
                 latency_ms=latency_ms,
                 raw=data,
+                finish_reason=data.get("done_reason") or "stop",
             )
 
         return await with_retry(
@@ -81,10 +87,7 @@ class OllamaProvider(LLMProvider):
             "POST", f"{self._base_url}/api/chat", json=payload
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Ollama error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                raise ProviderError.http(self.config.name, response.status_code)
 
             async for line in response.aiter_lines():
                 if not line:
@@ -101,19 +104,13 @@ class OllamaProvider(LLMProvider):
                     provider_used="ollama",
                     model_used=model,
                     is_final=is_final,
+                    finish_reason=data.get("done_reason") or "stop",
                     input_tokens=input_tokens if is_final else None,
                     output_tokens=output_tokens if is_final else None,
                 )
 
         if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used="ollama",
-                model_used=model,
-                is_final=True,
-                input_tokens=0,
-                output_tokens=0,
-            )
+            raise IncompleteStreamError("Missing completion signal")
 
 
 register_provider("ollama", OllamaProvider)

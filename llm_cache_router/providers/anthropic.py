@@ -5,7 +5,12 @@ import time
 from collections.abc import AsyncGenerator
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    IncompleteStreamError,
+    LLMProvider,
+    ProviderConfig,
+    ProviderError,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -16,6 +21,14 @@ class AnthropicProvider(LLMProvider):
         self._base_url = config.base_url or "https://api.anthropic.com/v1"
         if not config.api_key:
             raise ValueError("Anthropic api_key is required")
+
+    @staticmethod
+    def _chat(messages: list[Message]) -> dict:
+        system = [m["content"] for m in messages if m.get("role") == "system"]
+        payload = {"messages": [m for m in messages if m.get("role") != "system"]}
+        if system:
+            payload["system"] = [{"type": "text", "text": text} for text in system]
+        return payload
 
     async def complete(
         self,
@@ -28,7 +41,7 @@ class AnthropicProvider(LLMProvider):
             started = time.perf_counter()
             payload = {
                 "model": model,
-                "messages": messages,
+                **self._chat(messages),
                 "temperature": temperature,
                 "max_tokens": max_tokens or 512,
             }
@@ -41,7 +54,7 @@ class AnthropicProvider(LLMProvider):
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"Anthropic error: {response.status_code} {response.text}")
+                raise ProviderError.http(self.config.name, response.status_code)
             data = response.json()
             text_parts = [
                 item.get("text", "")
@@ -52,6 +65,7 @@ class AnthropicProvider(LLMProvider):
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
                 content="".join(text_parts),
+                finish_reason="length" if data.get("stop_reason") == "max_tokens" else "stop",
                 provider_used="anthropic",
                 model_used=model,
                 input_tokens=usage.get("input_tokens", 0),
@@ -75,7 +89,7 @@ class AnthropicProvider(LLMProvider):
     ) -> AsyncGenerator[LLMStreamChunk, None]:
         payload = {
             "model": model,
-            "messages": messages,
+            **self._chat(messages),
             "temperature": temperature,
             "max_tokens": max_tokens or 512,
             "stream": True,
@@ -83,6 +97,7 @@ class AnthropicProvider(LLMProvider):
         input_tokens = 0
         output_tokens = 0
         final_emitted = False
+        finish_reason = "stop"
         async with self._client.stream(
             "POST",
             f"{self._base_url}/messages",
@@ -93,10 +108,7 @@ class AnthropicProvider(LLMProvider):
             json=payload,
         ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Anthropic error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                raise ProviderError.http(self.config.name, response.status_code)
             event_type = ""
             async for line in response.aiter_lines():
                 if not line:
@@ -120,6 +132,8 @@ class AnthropicProvider(LLMProvider):
                             is_final=False,
                         )
                 elif event_type == "message_delta":
+                    if data.get("delta", {}).get("stop_reason") == "max_tokens":
+                        finish_reason = "length"
                     usage = data.get("usage", {})
                     output_tokens = int(usage.get("output_tokens", output_tokens))
                 elif event_type == "message_stop":
@@ -129,18 +143,12 @@ class AnthropicProvider(LLMProvider):
                         provider_used="anthropic",
                         model_used=model,
                         is_final=True,
+                        finish_reason=finish_reason,
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
                     )
         if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used="anthropic",
-                model_used=model,
-                is_final=True,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
+            raise IncompleteStreamError("Missing completion signal")
 
 
 register_provider("anthropic", AnthropicProvider)

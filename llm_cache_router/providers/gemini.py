@@ -6,7 +6,12 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from llm_cache_router.models import LLMResponse, LLMStreamChunk, Message
-from llm_cache_router.providers.base import LLMProvider, ProviderConfig, ProviderError
+from llm_cache_router.providers.base import (
+    IncompleteStreamError,
+    LLMProvider,
+    ProviderConfig,
+    ProviderError,
+)
 from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
@@ -18,6 +23,26 @@ class GeminiProvider(LLMProvider):
         if not config.api_key:
             raise ValueError("Gemini api_key is required")
 
+    @classmethod
+    def _chat(cls, messages: list[Message]) -> dict[str, Any]:
+        contents = []
+        system = []
+        for m in messages:
+            text = cls._extract_text_from_messages([m])
+            if m.get("role") == "system":
+                system.append({"text": text})
+            else:
+                contents.append(
+                    {
+                        "role": "model" if m.get("role") == "assistant" else "user",
+                        "parts": [{"text": text}],
+                    }
+                )
+        data: dict[str, Any] = {"contents": contents}
+        if system:
+            data["systemInstruction"] = {"parts": system}
+        return data
+
     async def complete(
         self,
         messages: list[Message],
@@ -27,27 +52,30 @@ class GeminiProvider(LLMProvider):
     ) -> LLMResponse:
         async def _call() -> LLMResponse:
             started = time.perf_counter()
-            text = self._extract_text_from_messages(messages)
             generation_cfg: dict[str, Any] = {"temperature": temperature}
             payload: dict[str, Any] = {
-                "contents": [{"role": "user", "parts": [{"text": text}]}],
+                **self._chat(messages),
                 "generationConfig": generation_cfg,
             }
             if max_tokens is not None:
                 generation_cfg["maxOutputTokens"] = max_tokens
 
             response = await self._client.post(
-                f"{self._base_url}/models/{model}:generateContent?key={self.config.api_key}",
+                f"{self._base_url}/models/{model}:generateContent",
+                headers={"x-goog-api-key": self.config.api_key or ""},
                 json=payload,
             )
             if response.status_code >= 400:
-                raise ProviderError(f"Gemini error: {response.status_code} {response.text}")
+                raise ProviderError.http(self.config.name, response.status_code)
             data = response.json()
             candidate = data["candidates"][0]["content"]["parts"][0]["text"]
             usage = data.get("usageMetadata", {})
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
                 content=candidate,
+                finish_reason="length"
+                if data["candidates"][0].get("finishReason") == "MAX_TOKENS"
+                else "stop",
                 provider_used="gemini",
                 model_used=model,
                 input_tokens=usage.get("promptTokenCount", 0),
@@ -69,28 +97,23 @@ class GeminiProvider(LLMProvider):
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
-        text = self._extract_text_from_messages(messages)
         generation_cfg: dict[str, Any] = {"temperature": temperature}
         payload: dict[str, Any] = {
-            "contents": [{"role": "user", "parts": [{"text": text}]}],
+            **self._chat(messages),
             "generationConfig": generation_cfg,
         }
         if max_tokens is not None:
             generation_cfg["maxOutputTokens"] = max_tokens
 
-        url = (
-            f"{self._base_url}/models/{model}:streamGenerateContent"
-            f"?alt=sse&key={self.config.api_key}"
-        )
+        url = f"{self._base_url}/models/{model}:streamGenerateContent?alt=sse"
         input_tokens = 0
         output_tokens = 0
         final_emitted = False
-        async with self._client.stream("POST", url, json=payload) as response:
+        async with self._client.stream(
+            "POST", url, headers={"x-goog-api-key": self.config.api_key or ""}, json=payload
+        ) as response:
             if response.status_code >= 400:
-                body = await response.aread()
-                raise ProviderError(
-                    f"Gemini error: {response.status_code} {body.decode(errors='ignore')}"
-                )
+                raise ProviderError.http(self.config.name, response.status_code)
 
             async for line in response.aiter_lines():
                 if not line or not line.startswith("data: "):
@@ -122,19 +145,13 @@ class GeminiProvider(LLMProvider):
                     provider_used="gemini",
                     model_used=model,
                     is_final=is_final,
+                    finish_reason="length" if finish_reason == "MAX_TOKENS" else "stop",
                     input_tokens=input_tokens if is_final else None,
                     output_tokens=output_tokens if is_final else None,
                 )
 
         if not final_emitted:
-            yield LLMStreamChunk(
-                delta="",
-                provider_used="gemini",
-                model_used=model,
-                is_final=True,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
+            raise IncompleteStreamError("Missing completion signal")
 
 
 register_provider("gemini", GeminiProvider)

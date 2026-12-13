@@ -1,0 +1,9 @@
+services:
+  gateway:
+    build: .
+    ports: ["127.0.0.1:8000:8000"]
+    environment:
+      - ROUTER_API_KEY
+      - OPENAI_API_KEY
+    volumes:
+      - ./gateway.example.yaml:/config/router.yaml:ro

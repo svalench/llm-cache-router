@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from importlib.util import find_spec
 from typing import Any, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # OpenAI/Anthropic multimodal: content может быть str или list блоков
 Message: TypeAlias = dict[str, Any]
 
 
 class RoutingStrategy(StrEnum):
+    SMART = "smart"
     CHEAPEST_FIRST = "cheapest_first"
     FASTEST_FIRST = "fastest_first"
     FALLBACK_CHAIN = "fallback_chain"
@@ -36,8 +38,8 @@ class CacheConfig(BaseModel):
 
     backend: str = "memory"
     threshold: float = 0.92
-    ttl: int = 3600
-    max_entries: int = 10_000
+    ttl: int = Field(default=3600, ge=1)
+    max_entries: int = Field(default=10_000, ge=1)
     min_query_length: int = 10
     exact_match: bool = False
     key_version: str = "v1"
@@ -52,10 +54,20 @@ class CacheConfig(BaseModel):
     qdrant_api_key: str | None = None
     qdrant_collection: str = "llm_cache_router"
 
+    @model_validator(mode="after")
+    def select_default_mode(self) -> CacheConfig:
+        if (
+            "exact_match" not in self.model_fields_set
+            and self.embedding_model != "hash"
+            and find_spec("sentence_transformers") is None
+        ):
+            self.exact_match = True
+        return self
+
 
 class TokenUsage(BaseModel):
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
 
 
 class LLMResponse(BaseModel):
@@ -66,6 +78,8 @@ class LLMResponse(BaseModel):
     cache_similarity: float | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    finish_reason: str = "stop"
+    cost_known: bool = True
     cost_usd: float = 0.0
     latency_ms: int = 0
     raw: dict[str, Any] | None = None
@@ -78,6 +92,8 @@ class LLMStreamChunk(BaseModel):
     is_final: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
+    finish_reason: str = "stop"
+    cost_known: bool = True
     cost_usd: float | None = None
     cache_hit: bool = False
     cache_similarity: float | None = None
@@ -91,6 +107,8 @@ class ModelUsageStat(BaseModel):
 
 
 class WarmupEntry(BaseModel):
+    tenant_id: str | None = None
+    user_id: str | None = None
     messages: list[Message]
     model: str
     temperature: float = 0.0
@@ -114,6 +132,7 @@ class RouterStats(BaseModel):
 
 
 class CacheEntry(BaseModel):
+    scope: str = ""
     query: str
     response: LLMResponse
     embedding: list[float]

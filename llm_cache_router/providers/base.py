@@ -17,16 +17,27 @@ class ProviderConfig:
     base_url: str | None = None
     timeout: float = 30.0
     retry: RetryConfig = field(default_factory=RetryConfig)
+    trust_env: bool = True
 
 
 class ProviderError(RuntimeError):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+    @classmethod
+    def http(cls, provider: str, status: int) -> ProviderError:
+        return cls(f"{provider} error: HTTP {status}", status)
+
+
+class IncompleteStreamError(ProviderError):
+    """The transport closed without a provider completion signal."""
 
 
 class LLMProvider(ABC):
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
-        self._client = httpx.AsyncClient(timeout=self.config.timeout)
+        self._client = httpx.AsyncClient(timeout=self.config.timeout, trust_env=config.trust_env)
 
     @abstractmethod
     async def complete(

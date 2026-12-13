@@ -12,3 +12,8 @@ tests/
 *.pyo
 .env
 uv.lock
+
+router.yaml
+.env.*
+*.pem
+*.key
