@@ -23,6 +23,26 @@ class GeminiProvider(LLMProvider):
         if not config.api_key:
             raise ValueError("Gemini api_key is required")
 
+    @classmethod
+    def _chat(cls, messages: list[Message]) -> dict[str, Any]:
+        contents = []
+        system = []
+        for m in messages:
+            text = cls._extract_text_from_messages([m])
+            if m.get("role") == "system":
+                system.append({"text": text})
+            else:
+                contents.append(
+                    {
+                        "role": "model" if m.get("role") == "assistant" else "user",
+                        "parts": [{"text": text}],
+                    }
+                )
+        data: dict[str, Any] = {"contents": contents}
+        if system:
+            data["systemInstruction"] = {"parts": system}
+        return data
+
     async def complete(
         self,
         messages: list[Message],
@@ -32,10 +52,9 @@ class GeminiProvider(LLMProvider):
     ) -> LLMResponse:
         async def _call() -> LLMResponse:
             started = time.perf_counter()
-            text = self._extract_text_from_messages(messages)
             generation_cfg: dict[str, Any] = {"temperature": temperature}
             payload: dict[str, Any] = {
-                "contents": [{"role": "user", "parts": [{"text": text}]}],
+                **self._chat(messages),
                 "generationConfig": generation_cfg,
             }
             if max_tokens is not None:
@@ -54,6 +73,9 @@ class GeminiProvider(LLMProvider):
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
                 content=candidate,
+                finish_reason="length"
+                if data["candidates"][0].get("finishReason") == "MAX_TOKENS"
+                else "stop",
                 provider_used="gemini",
                 model_used=model,
                 input_tokens=usage.get("promptTokenCount", 0),
@@ -75,10 +97,9 @@ class GeminiProvider(LLMProvider):
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
-        text = self._extract_text_from_messages(messages)
         generation_cfg: dict[str, Any] = {"temperature": temperature}
         payload: dict[str, Any] = {
-            "contents": [{"role": "user", "parts": [{"text": text}]}],
+            **self._chat(messages),
             "generationConfig": generation_cfg,
         }
         if max_tokens is not None:
@@ -124,6 +145,7 @@ class GeminiProvider(LLMProvider):
                     provider_used="gemini",
                     model_used=model,
                     is_final=is_final,
+                    finish_reason="length" if finish_reason == "MAX_TOKENS" else "stop",
                     input_tokens=input_tokens if is_final else None,
                     output_tokens=output_tokens if is_final else None,
                 )

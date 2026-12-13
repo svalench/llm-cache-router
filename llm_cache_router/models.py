@@ -11,6 +11,7 @@ Message: TypeAlias = dict[str, Any]
 
 
 class RoutingStrategy(StrEnum):
+    SMART = "smart"
     CHEAPEST_FIRST = "cheapest_first"
     FASTEST_FIRST = "fastest_first"
     FALLBACK_CHAIN = "fallback_chain"
@@ -37,7 +38,7 @@ class CacheConfig(BaseModel):
 
     backend: str = "memory"
     threshold: float = 0.92
-    ttl: int = Field(default=3600, ge=0)
+    ttl: int = Field(default=3600, ge=1)
     max_entries: int = Field(default=10_000, ge=1)
     min_query_length: int = 10
     exact_match: bool = False
@@ -77,6 +78,7 @@ class LLMResponse(BaseModel):
     cache_similarity: float | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    finish_reason: str = "stop"
     cost_known: bool = True
     cost_usd: float = 0.0
     latency_ms: int = 0
@@ -90,6 +92,7 @@ class LLMStreamChunk(BaseModel):
     is_final: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
+    finish_reason: str = "stop"
     cost_known: bool = True
     cost_usd: float | None = None
     cache_hit: bool = False

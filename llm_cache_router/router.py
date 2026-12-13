@@ -4,15 +4,19 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator, Iterator
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, nullcontext
 from typing import Any
+
+import httpx
 
 import llm_cache_router.providers  # noqa: F401
 from llm_cache_router.cache.base import CacheBackend
 from llm_cache_router.cache.memory import InMemorySemanticCache
 from llm_cache_router.cache.qdrant import QdrantSemanticCache
 from llm_cache_router.cache.redis import RedisSemanticCache
+from llm_cache_router.cost.state import SQLiteState
 from llm_cache_router.cost.tracker import BudgetExceededError, CostTracker
 from llm_cache_router.models import (
     CacheConfig,
@@ -26,12 +30,18 @@ from llm_cache_router.models import (
     WarmupEntry,
 )
 from llm_cache_router.pricing.manager import get_pricing_manager
-from llm_cache_router.providers.base import IncompleteStreamError, LLMProvider, ProviderConfig
+from llm_cache_router.providers.base import (
+    IncompleteStreamError,
+    LLMProvider,
+    ProviderConfig,
+    ProviderError,
+)
 from llm_cache_router.providers.registry import get_provider_class
-from llm_cache_router.retry import RetryConfig
+from llm_cache_router.retry import RETRYABLE_STATUS_CODES, RetryConfig
 from llm_cache_router.strategies.cheapest import CheapestFirstStrategy
 from llm_cache_router.strategies.fallback import FallbackChainStrategy
 from llm_cache_router.strategies.fastest import FastestFirstStrategy
+from llm_cache_router.strategies.smart import Optimization, RouteDecision, SmartStrategy
 
 ProviderSettings = dict[str, dict[str, Any]]
 logger = logging.getLogger(__name__)
@@ -42,18 +52,36 @@ class LLMRouter:
         self,
         providers: ProviderSettings,
         cache: CacheConfig | None = None,
-        strategy: RoutingStrategy = RoutingStrategy.CHEAPEST_FIRST,
+        strategy: RoutingStrategy | str = RoutingStrategy.CHEAPEST_FIRST,
         budget: dict | None = None,
         fallback_chain: list[str] | None = None,
+        *,
+        state_path: str | None = None,
+        tracer: Any = None,
+        smart_models: list[str] | None = None,
+        optimization: Optimization | str = Optimization.BALANCED,
     ) -> None:
+        self._strategy_type = RoutingStrategy(strategy)
+        self._optimization = Optimization(optimization)
+        self._smart = None
+        if self._strategy_type == RoutingStrategy.SMART:
+            self._smart = SmartStrategy(providers, smart_models, self._optimization)
+        elif smart_models is not None or self._optimization != Optimization.BALANCED:
+            raise ValueError("Set strategy='smart' to select model tiers or optimization")
+        if self._optimization == Optimization.PRIVACY:
+            if cache is None:
+                cache = CacheConfig(exact_match=True)
+            if cache.backend != "memory" or not cache.exact_match:
+                raise ValueError("Privacy requires exact in-memory caching")
         self._provider_settings = providers
         self._providers = self._build_providers(providers)
         self._model_to_provider_names = self._build_model_index(providers)
         self._config = cache or CacheConfig()
         self._cache: CacheBackend = self._build_cache(self._config)
-        self._cost_tracker = CostTracker(budget=budget)
+        self._state = SQLiteState(state_path) if state_path else None
+        self._tracer = tracer
+        self._cost_tracker = CostTracker(budget=budget, state=self._state)
 
-        self._strategy_type = strategy
         self._cheapest = CheapestFirstStrategy()
         self._fastest = FastestFirstStrategy()
         self._fallback = FallbackChainStrategy(
@@ -70,6 +98,32 @@ class LLMRouter:
         self._model_usage: dict[str, ModelUsageStat] = {}
         self._usage_lock = asyncio.Lock()
         self._flights: dict[str, asyncio.Future[LLMResponse]] = {}
+
+    def _span(self, method: str, model: str) -> Any:
+        if self._tracer is None:
+            return nullcontext()
+        return self._tracer.start_as_current_span(
+            f"llm_router.{method}",
+            attributes={"gen_ai.request.model": model},
+            record_exception=False,
+            set_status_on_exception=False,
+        )
+
+    def _observe(self, provider: str, model: str, latency: int) -> None:
+        if self._strategy_type == RoutingStrategy.FASTEST_FIRST:
+            key = f"{provider}/{model}"
+            if self._state:
+                self._state.observe(key, latency)
+            self._fastest.observe(key, latency)
+
+    def route(self, messages: list[Message], model: str = "auto") -> RouteDecision:
+        """Explain a smart decision without performing inference."""
+        if self._smart is None:
+            raise ValueError("route() requires strategy='smart'")
+        return self._smart.decide(messages, model)
+
+    def _resolve(self, messages: list[Message], model: str) -> str:
+        return self.route(messages, model).provider_model if self._smart else model
 
     async def __aenter__(self) -> LLMRouter:
         return self
@@ -169,13 +223,17 @@ class LLMRouter:
         user_id: str | None = None,
         cache: bool = True,
     ) -> LLMResponse:
+        model = self._resolve(messages, model)
         max_tokens = self._limit(max_tokens)
         scope = self._scope(messages, temperature, max_tokens, tenant_id, user_id)
         await self._increment_total_requests()
         with self._flight(messages, model, scope, cache) as (flight, leader):
             if not leader:
                 return await self._shared(flight)
-            response = await self._complete(messages, model, temperature, max_tokens, scope, cache)
+            with self._span("complete", model):
+                response = await self._complete(
+                    messages, model, temperature, max_tokens, scope, cache
+                )
             flight.set_result(response.model_copy(deep=True))
             return response
 
@@ -213,11 +271,8 @@ class LLMRouter:
         else:
             response = await call(selected)
         response.cache_hit = False
-        if self._strategy_type == RoutingStrategy.FASTEST_FIRST:
-            self._fastest.observe(
-                f"{response.provider_used}/{response.model_used}", response.latency_ms
-            )
-        if cache:
+        self._observe(response.provider_used, response.model_used, response.latency_ms)
+        if cache and response.finish_reason == "stop" and response.content:
             await self._cache.set(messages, response, model=model, scope=scope)
         return response
 
@@ -249,6 +304,7 @@ class LLMRouter:
         user_id: str | None = None,
         cache: bool = True,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
+        model = self._resolve(messages, model)
         max_tokens = self._limit(max_tokens)
         scope = self._scope(messages, temperature, max_tokens, tenant_id, user_id)
         await self._increment_total_requests()
@@ -257,6 +313,7 @@ class LLMRouter:
                 result = await self._shared(flight)
                 yield LLMStreamChunk(
                     delta=result.content,
+                    finish_reason=result.finish_reason,
                     provider_used=result.provider_used,
                     model_used=result.model_used,
                     is_final=True,
@@ -269,6 +326,48 @@ class LLMRouter:
             ) as source:
                 async for chunk in source:
                     yield chunk
+
+    async def _retry_stream(
+        self,
+        provider: LLMProvider,
+        model: str,
+        messages: list[Message],
+        temperature: float,
+        max_tokens: int | None,
+    ) -> AsyncGenerator[LLMStreamChunk, None]:
+        # A retry is safe for the downstream text only before the first chunk.
+        retry = getattr(getattr(provider, "config", None), "retry", RetryConfig(attempts=1))
+        attempts = max(1, retry.attempts)
+        for attempt in range(attempts):
+            emitted = False
+            try:
+                async with aclosing(
+                    provider.stream(
+                        messages=messages,
+                        model=model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                ) as source:
+                    while True:
+                        try:
+                            with self._span("stream_next", model):
+                                chunk = await anext(source)
+                        except StopAsyncIteration:
+                            if not emitted:
+                                raise IncompleteStreamError("Empty provider stream") from None
+                            return
+                        emitted = True
+                        yield chunk
+                return
+            except (httpx.TransportError, ProviderError) as exc:
+                transient = (
+                    isinstance(exc, (httpx.TransportError, IncompleteStreamError))
+                    or getattr(exc, "status_code", None) in RETRYABLE_STATUS_CODES
+                )
+                if emitted or not transient or attempt + 1 == attempts:
+                    raise
+                await asyncio.sleep(min(retry.max_delay_sec, retry.base_delay_sec * 2**attempt))
 
     async def _stream(
         self,
@@ -308,7 +407,9 @@ class LLMRouter:
             try:
                 with self._cost_tracker.reserve(name, actual, messages, max_tokens) as estimate:
                     parts: list[str] = []
-                    stream = self._providers[name].stream(
+                    started = time.perf_counter()
+                    stream = self._retry_stream(
+                        self._providers[name],
                         messages=messages,
                         model=actual,
                         temperature=temperature,
@@ -323,15 +424,19 @@ class LLMRouter:
                             if chunk.is_final:
                                 result = LLMResponse(
                                     content="".join(parts),
+                                    finish_reason=chunk.finish_reason,
                                     provider_used=name,
                                     model_used=actual,
                                     input_tokens=chunk.input_tokens or 0,
                                     output_tokens=chunk.output_tokens or 0,
                                 )
                                 await self._account(result, estimate)
+                                self._observe(
+                                    name, actual, int((time.perf_counter() - started) * 1000)
+                                )
                                 chunk.cost_usd = result.cost_usd
                                 chunk.cost_known = result.cost_known
-                                if cache:
+                                if cache and result.finish_reason == "stop" and result.content:
                                     await self._cache.set(
                                         messages, result, model=model, scope=scope
                                     )
@@ -394,6 +499,10 @@ class LLMRouter:
         Если ``model`` передан — удаляются только записи этой модели,
         иначе — все записи кэша.
         """
+        if model and self._smart:
+            if model == "auto":
+                return sum([await self._cache.invalidate(model=k) for k in self._smart.tiers])
+            model = self._resolve([], model)
         return await self._cache.invalidate(model=model)
 
     async def clear_cache(self) -> None:
@@ -421,7 +530,7 @@ class LLMRouter:
                 if skip_cached:
                     cached, _ = await self._cache.get(
                         entry.messages,
-                        model=entry.model,
+                        model=self._resolve(entry.messages, entry.model),
                         scope=self._scope(
                             entry.messages,
                             entry.temperature,
@@ -466,12 +575,12 @@ class LLMRouter:
                 ) from exc
         raise ValueError(f"Unsupported cache backend: {config.backend}")
 
-    @staticmethod
-    def _build_providers(providers: ProviderSettings) -> dict[str, LLMProvider]:
+    def _build_providers(self, providers: ProviderSettings) -> dict[str, LLMProvider]:
         instances: dict[str, LLMProvider] = {}
         for provider_name, raw_cfg in providers.items():
             cfg = ProviderConfig(
                 name=provider_name,
+                trust_env=self._optimization != Optimization.PRIVACY,
                 api_key=raw_cfg.get("api_key"),
                 base_url=raw_cfg.get("base_url"),
                 timeout=float(raw_cfg.get("timeout", 30.0)),
@@ -501,6 +610,8 @@ class LLMRouter:
         return keys
 
     async def _select_provider_model(self, model: str) -> str:
+        if self._smart:
+            return model
         providers_for_model = self._model_to_provider_names.get(model, [])
         if not providers_for_model:
             # model может приходить в формате provider/model
@@ -514,6 +625,8 @@ class LLMRouter:
             provider_name, model_name = await self._cheapest.select(options)
             return f"{provider_name}/{model_name}"
         if self._strategy_type == RoutingStrategy.FASTEST_FIRST:
+            if self._state:
+                self._fastest.load(self._state.latencies())
             return self._fastest.select(provider_models)
         return provider_models[0]
 

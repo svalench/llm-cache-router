@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from llm_cache_router import CacheConfig, LLMRouter, RoutingStrategy
 from llm_cache_router.cost.tracker import BudgetExceededError
+from llm_cache_router.strategies.smart import Optimization
 
 
 class Strict(BaseModel):
@@ -39,8 +40,11 @@ class GatewayConfig(Strict):
     keys: dict[str, str] = Field(min_length=1, repr=False)
     strategy: RoutingStrategy = RoutingStrategy.FASTEST_FIRST
     fallback_chain: list[str] | None = None
+    smart_models: list[str] | None = None
+    optimization: Optimization = Optimization.BALANCED
     cache: CacheConfig = Field(default_factory=lambda: CacheConfig(exact_match=True))
     budget: dict[str, float] | None = None
+    state_path: str | None = None
 
     @model_validator(mode="after")
     def check_keys(self) -> "GatewayConfig":
@@ -129,9 +133,15 @@ def create_app(config: GatewayConfig) -> FastAPI:
         cache=config.cache,
         strategy=config.strategy,
         budget=config.budget,
+        state_path=config.state_path,
         fallback_chain=config.fallback_chain,
+        smart_models=config.smart_models,
+        optimization=config.optimization,
     )
     models = sorted({m for p in config.providers.values() for m in p.models})
+
+    if router._smart:
+        models = sorted({"auto", *(k.split("/", 1)[1] for k in router._smart.tiers)})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -198,7 +208,7 @@ def create_app(config: GatewayConfig) -> FastAPI:
                             {
                                 "index": 0,
                                 "message": {"role": "assistant", "content": result.content},
-                                "finish_reason": "stop",
+                                "finish_reason": result.finish_reason,
                             }
                         ],
                         "usage": usage(result.input_tokens, result.output_tokens),
@@ -229,7 +239,9 @@ def create_app(config: GatewayConfig) -> FastAPI:
                                     {
                                         "index": 0,
                                         "delta": delta,
-                                        "finish_reason": "stop" if chunk.is_final else None,
+                                        "finish_reason": chunk.finish_reason
+                                        if chunk.is_final
+                                        else None,
                                     }
                                 ],
                             }

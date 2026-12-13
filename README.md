@@ -14,6 +14,7 @@
 
 ## Table of Contents
 
+- [Gateway and smart routing](#gateway-and-smart-routing)
 - [Why llm-cache-router](#why-llm-cache-router)
 - [Scope and limitations](#scope-and-limitations)
 - [Features](#features)
@@ -54,15 +55,15 @@ One async API. Six named providers plus OpenAI-compatible endpoints. Three cache
 
 - The package is **beta**. Validate cache correctness, latency, and savings on your own workload before production use.
 - Semantic similarity is not a correctness guarantee. The offline demo uses exact matching and a hash encoder; it does not demonstrate semantic understanding or benchmark savings.
-- Budget counters are process-local and checked **after** provider usage is recorded, not before a billable request. They are not a hard provider-side spending cap.
-- Load embedding models only from trusted repositories or local directories. The default embedding model may download weights on first use. If loading fails, the current cache backends fall back to hashing; hash similarity is not a substitute for semantic embeddings.
+- Budgets reserve an estimate before dispatch. Counters are local unless a shared SQLite path is configured. Retain provider-side limits for a hard cap.
+- Use trusted embedding models. Explicit semantic mode requires the semantic extra and may download weights. Errors propagate if the encoder cannot load.
 
 ## Features
 
 - **Semantic cache** — vector-similarity matching via `sentence-transformers`, not just exact string hashing. Optional `exact_match` mode, key versioning and manual invalidation for correctness-sensitive workloads.
 - **Multimodal-aware cache keys** — images, audio, and video blocks are hashed into the query; cache is scoped per requested `model`.
 - **Multi-provider routing** across OpenAI, Anthropic, Google Gemini, Ollama, MiniMax, Qwen (Dashscope) and any OpenAI-compatible endpoint (OpenRouter, vLLM, llama.cpp server, LiteLLM proxy, self-hosted inference).
-- **Three routing strategies**: `CHEAPEST_FIRST`, `FASTEST_FIRST`, `FALLBACK_CHAIN`.
+- **Four routing strategies** — SMART, CHEAPEST_FIRST, FASTEST_FIRST and FALLBACK_CHAIN.
 - **Pluggable cache backends**: in-memory (FAISS), Redis, Qdrant.
 - **Streaming** — native async SSE streaming for every provider, transparent to the cache layer.
 - **Cost tracker** with per-model pricing, daily/monthly budget limits and savings accounting.
@@ -71,7 +72,7 @@ One async API. Six named providers plus OpenAI-compatible endpoints. Three cache
 - **Typed** — Pydantic v2 models everywhere, fully typed public API.
 - **Tested** — unit tests covering router, cache (incl. multimodal keys, model isolation, invalidation, key versioning), strategies, embeddings, providers, retry, warmup, HTTP middleware, and the offline demo.
 
-> **Latest:** [0.3.2 changelog](CHANGELOG.md): cache isolation fixes, current Qdrant support, and validated release publishing.
+> **0.6.0** adds [smart routing and an OpenAI-compatible text gateway](#gateway-and-smart-routing). Read the [migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) before upgrading.
 
 ## Installation
 
@@ -82,6 +83,8 @@ pip install llm-cache-router
 Optional extras:
 
 ```bash
+pip install "llm-cache-router[gateway]"   # Gateway server
+pip install "llm-cache-router[semantic]"  # Sentence encoders and FAISS
 pip install "llm-cache-router[redis]"     # Redis cache backend
 pip install "llm-cache-router[qdrant]"    # Qdrant vector cache backend
 pip install "llm-cache-router[fastapi]"   # FastAPI middleware + Prometheus
@@ -91,7 +94,56 @@ pip install "llm-cache-router[dev]"       # tests, ruff, mypy
 
 Requires **Python 3.11+**.
 
-The core install includes **Pydantic, HTTPX, NumPy, FAISS CPU, and sentence-transformers** (which also brings in PyTorch and other dependencies). It is not a single-dependency or small-download install. Package installation needs network access unless those packages are already available locally.
+The core install uses Pydantic, HTTPX and NumPy. Install the semantic extra for local sentence embeddings and FAISS. Set exact_match explicitly to keep the same behavior across environments. When omitted, the SDK defaults to exact matching without sentence-transformers and semantic matching with it, or when the hash encoder is explicitly selected. Gateway YAML defaults to exact matching.
+
+## Gateway and smart routing
+
+Install `pip install "llm-cache-router[gateway]"`. Copy [gateway.example.yaml](https://github.com/svalench/llm-cache-router/blob/main/gateway.example.yaml) to `router.yaml`. Set `ROUTER_API_KEY` to a new random token for your client, and set `OPENAI_API_KEY` for the upstream provider. Keep both out of version control.
+
+```bash
+llm-cache-router serve --config router.yaml --port 8000
+# Alternatively, run the bundled example with Docker Compose
+docker compose -f compose.gateway.yaml up --build
+```
+
+The example sends billable requests on cache misses. The server binds to loopback by default. Put TLS, request-size limits and rate limits in front of any remotely accessible deployment.
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key=os.environ["ROUTER_API_KEY"])
+answer = client.chat.completions.create(
+    model="auto", user="account-42",
+    messages=[{"role": "user", "content": "Explain why caching helps."}],
+)
+print(answer.model, answer.choices[0].message.content)
+```
+
+- Public `GET /health`, authenticated `GET /v1/models` and `POST /v1/chat/completions`. Text chat only. Supports system, assistant and user messages, temperature, one token limit, SSE streaming and `stream_options.include_usage`. Unsupported parameters such as tools are rejected.
+- Each YAML `keys` entry maps a tenant name to a unique bearer token. Use a distinct secret per tenant. `user` further partitions that tenant's cache. The caller controls this field, so authenticate users in your application and supply it server-side. Omitting it enables sharing inside the tenant. `Cache-Control: no-store` bypasses reads, writes and coalescing. `X-Cache` reports HIT or MISS.
+- The Python SDK accepts keyword arguments `tenant_id`, `user_id` and `cache=False` on both `complete` and `stream`. Without IDs, all callers of that router share a cache. Identical concurrent calls share one provider request per router. Stream followers receive a single completed response. Cancelling the leader fails outstanding followers. The SDK retries transient stream failures only before output starts.
+- Use `strategy="smart"` with `model="auto"`. List `smart_models` as provider/model keys in ascending capability order. If omitted, configuration order defines the tiers. `router.route(messages)` returns a local decision with `provider_model`, complexity (0–3) and reason. A fixed model bypasses scoring for selection. `invalidate_cache("auto")` invalidates every configured smart tier.
+- `balanced` maps greetings, short requests, analysis and code/long context across the ordered tiers. `economy` lowers the score by one, `quality` uses the last tier and `privacy` limits dispatch to loopback Ollama or OpenAI-compatible endpoints and exact memory caching. Ensure your local inference service itself does not forward data. These are deterministic English/Russian heuristics. Measure quality and costs on your workload.
+
+```python
+from llm_cache_router import CacheConfig, LLMRouter
+
+router = LLMRouter(
+    providers={"ollama": {"models": ["small", "large"]}},
+    strategy="smart", optimization="balanced",
+    smart_models=["ollama/small", "ollama/large"],
+    cache=CacheConfig(exact_match=True),
+)
+print(router.route([{"role": "user", "content": "Implement a parser"}]))
+```
+
+### Worker state and integrations
+
+- Set `state_path` on the router or in YAML to a writable SQLite file on a local disk. Workers using the same file share UTC daily/monthly costs, reservations and FASTEST_FIRST latency averages. Lifetime totals and cache metrics remain local. Keep separate files for independent budgets. A killed worker can leave a conservative reservation until the UTC period resets. Use low-contention local storage. SQLite operations are synchronous.
+- Pass an OpenTelemetry tracer via `tracer=trace.get_tracer("my-app")` from your installed OpenTelemetry SDK. Completion and upstream stream-read spans carry the selected model. No prompt text is attached.
+- With Django ASGI, assign a worker-local router to `settings.LLM_ROUTER`, add `llm_cache_router.middleware.django.LLMRouterMiddleware` to `MIDDLEWARE`, then use `await request.llm_router.complete(...)` in async views. The host owns router shutdown.
+
 
 ## Quickstart (offline, no API key)
 
@@ -229,7 +281,8 @@ print(results)  # {"warmed": 2, "skipped": 0, "failed": 0}
 
 | Strategy | Description |
 |---|---|
-| `CHEAPEST_FIRST` | Picks the cheapest provider/model by live pricing for each call. |
+| SMART | Selects a configured tier locally from request complexity and operator policy. |
+| `CHEAPEST_FIRST` | Compares input prices for the requested model across providers. |
 | `FASTEST_FIRST` | Picks the provider with the lowest observed latency (EMA). |
 | `FALLBACK_CHAIN` | Tries providers in order, falls back on error/timeout. |
 
@@ -248,7 +301,7 @@ router = LLMRouter(
 
 ### In-memory (FAISS)
 
-Default. Zero dependencies beyond the core install. Best for single-process apps and tests.
+Exact mode uses a bounded LRU dictionary. Semantic mode uses FAISS when installed or NumPy otherwise.
 
 ```python
 cache=CacheConfig(backend="memory", threshold=0.92, ttl=3600, max_entries=10_000)
@@ -256,7 +309,7 @@ cache=CacheConfig(backend="memory", threshold=0.92, ttl=3600, max_entries=10_000
 
 ### Redis
 
-Production-grade distributed cache with LRU eviction, configurable timeouts, retry/backoff and bounded candidate set for vector search.
+Redis exact mode uses one direct GET per lookup. Semantic mode compares candidate vectors on the client. Set redis_candidate_k to bound the number of recently inserted candidates.
 
 ```python
 cache=CacheConfig(
@@ -369,9 +422,9 @@ Binary media is stored in the cache key as a short `sha256` fingerprint, not the
 
 ## Budget and Cost Tracking
 
-Set per-day and per-month USD limits. A `BudgetExceededError` is raised when recorded usage crosses a limit, **after the provider call has already happened**. Counters reset when the process restarts and are not shared across workers. Use provider-side limits for a hard spending cap.
+Before each provider call, budgeted routers reserve an estimate based on serialized prompt bytes plus overhead and the output limit (default 1,024 tokens with budgets). Concurrent reservations count against both limits. An unknown price or insufficient balance raises BudgetExceededError before dispatch. Actual usage is reconciled on completion. Missing usage may be estimated, actual overages can still raise after dispatch, and interrupted requests can incur unreported charges.
 
-Costs and savings are estimates based on reported token usage and the pricing catalog, not reconciled invoices. Unknown model prices currently contribute zero to cost accounting.
+Costs and savings are estimates. Without budgets, unknown prices contribute zero with cost_known=False. The bundled MiniMax-M2.5 estimate uses [reference rates](https://vercel.com/ai-gateway/models/minimax/minimax-m2.5). Verify provider-specific rates independently.
 
 ```python
 router = LLMRouter(
@@ -491,9 +544,6 @@ Tests use fake providers/clients and block outbound connections. They do not val
 
 ## Roadmap
 
-- **v0.3** — Request tracing hooks (OpenTelemetry spans).
-- **v0.4** — Streaming retry (reconnect on SSE drop); Django helpers and middleware.
-- **v0.5** — Persistent budget counters (Redis/SQLite) surviving process restarts; shared EMA latency metrics for multi-worker deployments.
 - **v1.0** — LLM-verified cache hits (cheap re-check of semantic matches on a mini model); pluggable pricing providers.
 
 ## Contributing
@@ -512,9 +562,9 @@ MIT — see [LICENSE](LICENSE) for details.
 
 ## 🇷🇺 Краткое описание (Russian)
 
-**llm-cache-router** — Python-библиотека в статусе beta для семантического кэширования LLM-запросов, мульти-провайдер роутинга и учёта стоимости. Кэш позволяет повторно использовать ответы без вызова провайдера; экономия зависит от нагрузки и настроек, подтверждённого production-бенчмарка здесь нет. Поддерживаются OpenAI, Anthropic, Gemini, Ollama, MiniMax, Qwen и OpenAI-compatible endpoints, три бэкенда кэша (in-memory / Redis / Qdrant), инвалидация и версионирование ключей, точное совпадение, стриминг и FastAPI-middleware с Prometheus-метриками. Дневные/месячные лимиты проверяются после вызова провайдера; счётчики локальны для процесса и не являются жёстким ограничением расходов.
+**llm-cache-router** — Python-библиотека в статусе beta для семантического кэширования LLM-запросов, мульти-провайдер роутинга и учёта стоимости. Кэш позволяет повторно использовать ответы без вызова провайдера; экономия зависит от нагрузки и настроек, подтверждённого production-бенчмарка здесь нет. Поддерживаются OpenAI, Anthropic, Gemini, Ollama, MiniMax, Qwen и OpenAI-compatible endpoints, три бэкенда кэша (in-memory / Redis / Qdrant), инвалидация и версионирование ключей, точное совпадение, стриминг и FastAPI-middleware с Prometheus-метриками. Бюджет резервируется до запроса. Для общих счётчиков на одном сервере доступен SQLite.
 
-**v0.3.0:** провайдер `openai_compatible` (OpenRouter, vLLM, llama.cpp, LiteLLM proxy), инвалидация и версионирование ключей кэша, режим точного совпадения. [Release notes](docs/releases/v0.3.0.md).
+**v0.6.0** — автоматический выбор модели, шлюз для текстовых запросов OpenAI, разделение кэша по клиентам и предварительное резервирование бюджета.
 
 **Установка:**
 
@@ -530,4 +580,4 @@ pip install "llm-cache-router[all]"
 
 Требуется **Python 3.11+**. Полная документация и примеры — выше (на английском).
 
-**Демо без API-ключа:** [offline quickstart](#quickstart-offline-no-api-key) — после установки `llm-cache-router demo` использует фиксированный ответ, hash encoder и точное совпадение без сетевых запросов и загрузки моделей. Установка пакета включает ML-зависимости. Docker-демо и [Colab playground](notebooks/playground.ipynb) требуют OpenAI API key и могут приводить к платным вызовам.
+**Демо без API-ключа** — после установки запустите llm-cache-router demo. Для векторного поиска установите llm-cache-router[semantic].

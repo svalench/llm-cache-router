@@ -54,6 +54,7 @@ class OllamaProvider(LLMProvider):
                 output_tokens=usage_completion,
                 latency_ms=latency_ms,
                 raw=data,
+                finish_reason=data.get("done_reason") or "stop",
             )
 
         return await with_retry(
@@ -103,6 +104,7 @@ class OllamaProvider(LLMProvider):
                     provider_used="ollama",
                     model_used=model,
                     is_final=is_final,
+                    finish_reason=data.get("done_reason") or "stop",
                     input_tokens=input_tokens if is_final else None,
                     output_tokens=output_tokens if is_final else None,
                 )

@@ -4,7 +4,9 @@ providers:
   openai:
     api_key: ${OPENAI_API_KEY}
     models: [gpt-4o-mini, gpt-4o]
-strategy: fastest_first
+strategy: smart
+optimization: balanced
+smart_models: [openai/gpt-4o-mini, openai/gpt-4o]
 cache:
   backend: memory
   exact_match: true

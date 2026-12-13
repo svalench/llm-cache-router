@@ -17,6 +17,7 @@ class ProviderConfig:
     base_url: str | None = None
     timeout: float = 30.0
     retry: RetryConfig = field(default_factory=RetryConfig)
+    trust_env: bool = True
 
 
 class ProviderError(RuntimeError):
@@ -36,7 +37,7 @@ class IncompleteStreamError(ProviderError):
 class LLMProvider(ABC):
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
-        self._client = httpx.AsyncClient(timeout=self.config.timeout)
+        self._client = httpx.AsyncClient(timeout=self.config.timeout, trust_env=config.trust_env)
 
     @abstractmethod
     async def complete(

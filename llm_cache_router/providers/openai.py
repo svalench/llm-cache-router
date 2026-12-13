@@ -71,6 +71,7 @@ class OpenAIProvider(LLMProvider):
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
                 content=choice,
+                finish_reason=data["choices"][0].get("finish_reason") or "stop",
                 provider_used=self._provider_label,
                 model_used=model,
                 input_tokens=usage.get("prompt_tokens", 0),
@@ -104,7 +105,7 @@ class OpenAIProvider(LLMProvider):
             payload["stream_options"] = {"include_usage": True}
         input_tokens = 0
         output_tokens = 0
-        final_emitted = False
+        finish_reason = None
         async with self._client.stream(
             "POST",
             f"{self._base_url}/chat/completions",
@@ -131,20 +132,20 @@ class OpenAIProvider(LLMProvider):
                     continue
                 choice = choices[0]
                 delta = choice.get("delta", {}).get("content", "") or ""
-                is_final = choice.get("finish_reason") is not None
-                if is_final:
-                    final_emitted = True
+                if choice.get("finish_reason"):
+                    finish_reason = choice["finish_reason"]
                 if delta:
                     yield LLMStreamChunk(
                         delta=delta, provider_used=self._provider_label, model_used=model
                     )
-        if not final_emitted:
+        if not finish_reason:
             raise IncompleteStreamError("Missing finish_reason")
         yield LLMStreamChunk(
             delta="",
             provider_used=self._provider_label,
             model_used=model,
             is_final=True,
+            finish_reason=finish_reason,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
         )

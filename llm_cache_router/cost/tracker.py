@@ -7,16 +7,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
+from llm_cache_router.cost.state import BudgetExceededError as BudgetExceededError
+from llm_cache_router.cost.state import SQLiteState, periods
 from llm_cache_router.models import Message, TokenUsage
 from llm_cache_router.pricing.manager import get_pricing_manager
 
 
-class BudgetExceededError(RuntimeError):
-    pass
-
-
 class CostTracker:
-    def __init__(self, budget: dict | None = None) -> None:
+    def __init__(self, budget: dict | None = None, state: SQLiteState | None = None) -> None:
+        self._state = state
         self.budget = dict(budget or {})
         self._reserved = 0.0
         for key, amount in self.budget.items():
@@ -49,6 +48,14 @@ class CostTracker:
             output_tokens=max_tokens if max_tokens is not None else 1024,
         )
         amount = self._calculate(provider, model, estimate)
+        if self._state:
+            dates = periods()
+            self._state.change(dates, held=amount, limits=self.budget)
+            try:
+                yield estimate
+            finally:
+                self._state.change(dates, held=-amount)
+            return
         for key, spent in (("daily_usd", self._daily_spend), ("monthly_usd", self._monthly_spend)):
             if key in self.budget and spent + self._reserved + amount > float(self.budget[key]):
                 raise BudgetExceededError(f"Estimated request exceeds {key}")
@@ -73,8 +80,11 @@ class CostTracker:
         async with self._lock:
             self._check_reset()
             cost = self._calculate(provider, model, usage)
-            self._daily_spend += cost
-            self._monthly_spend += cost
+            if self._state:
+                self._daily_spend, self._monthly_spend = self._state.change(periods(), spent=cost)
+            else:
+                self._daily_spend += cost
+                self._monthly_spend += cost
             self._total_spend += cost
 
             daily_limit = self.budget.get("daily_usd")
@@ -93,6 +103,9 @@ class CostTracker:
         return asyncio.run(self._record_async(provider, model, usage))
 
     def stats(self) -> dict[str, float | None]:
+        self._check_reset()
+        if self._state:
+            self._daily_spend, self._monthly_spend = self._state.read()
         daily_limit = self.budget.get("daily_usd")
         monthly_limit = self.budget.get("monthly_usd")
         remaining = None

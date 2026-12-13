@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- Local smart routing and inspectable complexity decisions with balanced, economy, quality and loopback privacy modes.
+- A bearer-authenticated OpenAI-compatible text chat gateway with SSE, YAML, CLI and Docker Compose.
+- Tenant and user cache partitions, per-call bypass and in-flight request coalescing for completions and streams.
+- Optional SQLite budget and latency state, OpenTelemetry hooks and async Django middleware.
+
+### Fixed
+- Cache keys bind generation parameters and conversation history. Incomplete streams no longer create cache hits. Stream retry and fallback stop after the first output.
+- Budget admission accounts for concurrent requests, missing prices and MiniMax-M2.5. HTTP errors preserve status for retry decisions.
+- Exact memory and Redis lookups bypass embedding and candidate scans. Semantic encoders load lazily off the event loop and use the actual vector size.
+
+### Migration
+- This release includes the 0.3.3, 0.4 and 0.5 development milestones. Install the semantic extra for sentence embeddings. Set exact_match explicitly. A missing semantic model raises an error when requested.
+- Rotate Redis namespaces and choose a fresh Qdrant collection before deploying. Cache identities changed. Exact Qdrant collections use a single constant vector dimension. Keep embedding models in separate collections.
+- Budgeted calls without a token limit now send 1,024 as the limit and reject unpriced models. Set tenant_id and user_id from trusted application identities. Disable caching for personalized requests without reliable identifiers.
+
 ## [0.3.2] - 2026-10-18
 
 ### Fixed
