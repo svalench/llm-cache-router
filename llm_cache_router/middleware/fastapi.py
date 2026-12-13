@@ -65,7 +65,22 @@ def cached_llm(
         @wraps(func)
         async def wrapper(*args, **kwargs):  # noqa: ANN002,ANN003
             if "messages" in kwargs and "model" in kwargs:
-                return await router.complete(kwargs["messages"], kwargs["model"])
+                return await router.complete(
+                    **{
+                        key: value
+                        for key, value in kwargs.items()
+                        if key
+                        in {
+                            "messages",
+                            "model",
+                            "temperature",
+                            "max_tokens",
+                            "tenant_id",
+                            "user_id",
+                            "cache",
+                        }
+                    }
+                )
             return await func(*args, **kwargs)
 
         return wrapper

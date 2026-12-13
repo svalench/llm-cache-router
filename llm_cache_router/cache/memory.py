@@ -4,12 +4,13 @@ import asyncio
 import heapq
 import importlib
 import time
+from collections import OrderedDict
 from typing import Any
 
 import numpy as np
 
 from llm_cache_router.cache.base import CacheBackend
-from llm_cache_router.embeddings.encoder import EncoderProtocol, HashingEncoder, SentenceEncoder
+from llm_cache_router.embeddings.encoder import AsyncEncoder
 from llm_cache_router.models import CacheConfig, CacheEntry, LLMResponse, Message
 
 faiss: Any
@@ -24,22 +25,14 @@ class InMemorySemanticCache(CacheBackend):
         self._config = config
         self._lock = asyncio.Lock()
         self._entries: list[CacheEntry] = []
-        self._faiss_index = None
+        self._faiss_index: Any = None
         self._vectors: list[np.ndarray] = []
-        self._dimension = 384
+        self._dimension = 0
+        self._exact: OrderedDict[tuple[str, str | None, str, str], CacheEntry] = OrderedDict()
         self._use_faiss = faiss is not None
 
-        self._encoder: EncoderProtocol
-        if config.embedding_model == "hash":
-            self._encoder = HashingEncoder(self._dimension)
-        else:
-            try:
-                self._encoder = SentenceEncoder(config.embedding_model)
-            except Exception:  # pragma: no cover
-                self._encoder = HashingEncoder(self._dimension)
+        self._encoder = AsyncEncoder(config.embedding_model)
 
-        if self._use_faiss:
-            self._faiss_index = faiss.IndexFlatIP(self._dimension)
         self._evictions = 0
         self._expired_removed = 0
 
@@ -53,10 +46,22 @@ class InMemorySemanticCache(CacheBackend):
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
             return None, None
+        if self._config.exact_match:
+            key = (self._config.key_version, model, scope, query_text)
+            found = self._exact.get(key)
+            if found is None:
+                return None, None
+            if found.is_expired(time.time()):
+                del self._exact[key]
+                self._expired_removed += 1
+                return None, None
+            found.hit_count += 1
+            self._exact.move_to_end(key)
+            return found, 1.0
         if not self._entries:
             return None, None
 
-        embedding = self._encoder.encode(query_text)
+        embedding = await self._encoder.encode(self._embedding_text(messages))
         async with self._lock:
             now_ts = time.time()
             self._purge_expired(now_ts)
@@ -89,7 +94,24 @@ class InMemorySemanticCache(CacheBackend):
         query_text = self._messages_to_text(messages)
         if len(query_text.strip()) < self._config.min_query_length:
             return
-        embedding = self._encoder.encode(query_text)
+        if self._config.exact_match:
+            key = (self._config.key_version, model, scope, query_text)
+            self._exact[key] = CacheEntry(
+                query=query_text,
+                model=model,
+                scope=scope,
+                key_version=self._config.key_version,
+                response=response.model_copy(deep=True),
+                embedding=[],
+                created_at_ts=time.time(),
+                ttl=self._config.ttl,
+            )
+            self._exact.move_to_end(key)
+            if len(self._exact) > self._config.max_entries:
+                self._exact.popitem(last=False)
+                self._evictions += 1
+            return
+        embedding = await self._encoder.encode(self._embedding_text(messages))
         entry = CacheEntry(
             query=query_text,
             response=response.model_copy(deep=True),
@@ -103,6 +125,11 @@ class InMemorySemanticCache(CacheBackend):
         )
 
         async with self._lock:
+            if not self._dimension:
+                self._dimension = int(embedding.size)
+                self._rebuild_index()
+            if self._dimension != embedding.size:
+                raise ValueError("Embedding dimension changed")
             self._entries.append(entry)
             self._vectors.append(embedding.astype(np.float32))
             if self._use_faiss and self._faiss_index is not None:
@@ -113,6 +140,7 @@ class InMemorySemanticCache(CacheBackend):
 
     async def clear(self) -> None:
         async with self._lock:
+            self._exact.clear()
             self._entries.clear()
             self._vectors.clear()
             self._rebuild_index()
@@ -121,6 +149,10 @@ class InMemorySemanticCache(CacheBackend):
         async with self._lock:
             kept: list[tuple[CacheEntry, np.ndarray]] = []
             removed = 0
+            for key in list(self._exact):
+                if model is None or key[1] == model:
+                    del self._exact[key]
+                    removed += 1
             for entry, vec in zip(self._entries, self._vectors, strict=False):
                 if model is None or entry.model == model:
                     removed += 1
@@ -211,7 +243,7 @@ class InMemorySemanticCache(CacheBackend):
         }
 
     def _rebuild_index(self) -> None:
-        if not self._use_faiss:
+        if not self._use_faiss or not self._dimension:
             return
         self._faiss_index = faiss.IndexFlatIP(self._dimension)
         if self._vectors:

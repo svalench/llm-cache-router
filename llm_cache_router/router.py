@@ -4,8 +4,8 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import aclosing, contextmanager
 from typing import Any
 
 import llm_cache_router.providers  # noqa: F401
@@ -69,6 +69,7 @@ class LLMRouter:
         self._provider_usage: dict[str, int] = {}
         self._model_usage: dict[str, ModelUsageStat] = {}
         self._usage_lock = asyncio.Lock()
+        self._flights: dict[str, asyncio.Future[LLMResponse]] = {}
 
     async def __aenter__(self) -> LLMRouter:
         return self
@@ -82,7 +83,14 @@ class LLMRouter:
         del exc_type, exc_val, exc_tb
         await self.close()
 
-    def _scope(self, messages: list[Message], temperature: float, max_tokens: int | None) -> str:
+    def _scope(
+        self,
+        messages: list[Message],
+        temperature: float,
+        max_tokens: int | None,
+        tenant_id: str | None,
+        user_id: str | None,
+    ) -> str:
         # Keep history and non-text messages strictly separated even in semantic mode.
         context = [dict(msg) for msg in messages]
         if (
@@ -93,6 +101,8 @@ class LLMRouter:
         ):
             context[-1].pop("content")
         material = [
+            tenant_id,
+            user_id,
             context,
             float(temperature),
             max_tokens,
@@ -113,17 +123,74 @@ class LLMRouter:
             return 1024
         return max_tokens
 
+    @contextmanager
+    def _flight(
+        self, messages: list[Message], model: str, scope: str, enabled: bool
+    ) -> Iterator[tuple[asyncio.Future[LLMResponse], bool]]:
+        # Compare full inputs, never approximate vectors, for in-flight work.
+        key = hashlib.sha256(
+            json.dumps([model, scope, self._config.key_version, messages], sort_keys=True).encode()
+        ).hexdigest()
+        if enabled and key in self._flights:
+            yield self._flights[key], False
+            return
+        future: asyncio.Future[LLMResponse] = asyncio.get_running_loop().create_future()
+        if enabled:
+            self._flights[key] = future
+        try:
+            yield future, True
+        except Exception as exc:
+            if not future.done():
+                future.set_exception(exc)
+                future.exception()  # consume if there are no followers
+            raise
+        finally:
+            if not future.done():
+                future.set_exception(IncompleteStreamError("Leader cancelled"))
+                future.exception()
+            if enabled:
+                self._flights.pop(key, None)
+
+    async def _shared(self, future: asyncio.Future[LLMResponse]) -> LLMResponse:
+        response = (await asyncio.shield(future)).model_copy(deep=True)
+        await self._record_cache_hit(response.cost_usd)
+        response.cache_hit = True
+        response.cost_usd = 0
+        return response
+
     async def complete(
         self,
         messages: list[Message],
         model: str,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        *,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        cache: bool = True,
     ) -> LLMResponse:
         max_tokens = self._limit(max_tokens)
-        scope = self._scope(messages, temperature, max_tokens)
+        scope = self._scope(messages, temperature, max_tokens, tenant_id, user_id)
         await self._increment_total_requests()
-        entry, similarity = await self._cache.get(messages, model=model, scope=scope)
+        with self._flight(messages, model, scope, cache) as (flight, leader):
+            if not leader:
+                return await self._shared(flight)
+            response = await self._complete(messages, model, temperature, max_tokens, scope, cache)
+            flight.set_result(response.model_copy(deep=True))
+            return response
+
+    async def _complete(
+        self,
+        messages: list[Message],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        scope: str,
+        cache: bool,
+    ) -> LLMResponse:
+        entry, similarity = (
+            await self._cache.get(messages, model=model, scope=scope) if cache else (None, None)
+        )
         if entry is not None:
             await self._record_cache_hit(entry.response.cost_usd)
             cached = entry.response.model_copy(deep=True)
@@ -150,7 +217,8 @@ class LLMRouter:
             self._fastest.observe(
                 f"{response.provider_used}/{response.model_used}", response.latency_ms
             )
-        await self._cache.set(messages, response, model=model, scope=scope)
+        if cache:
+            await self._cache.set(messages, response, model=model, scope=scope)
         return response
 
     async def _account(self, response: LLMResponse, estimate: TokenUsage | None) -> None:
@@ -176,13 +244,48 @@ class LLMRouter:
         model: str,
         temperature: float = 0.0,
         max_tokens: int | None = None,
+        *,
+        tenant_id: str | None = None,
+        user_id: str | None = None,
+        cache: bool = True,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
         max_tokens = self._limit(max_tokens)
-        scope = self._scope(messages, temperature, max_tokens)
+        scope = self._scope(messages, temperature, max_tokens, tenant_id, user_id)
         await self._increment_total_requests()
-        entry, similarity = await self._cache.get(messages, model=model, scope=scope)
+        with self._flight(messages, model, scope, cache) as (flight, leader):
+            if not leader:
+                result = await self._shared(flight)
+                yield LLMStreamChunk(
+                    delta=result.content,
+                    provider_used=result.provider_used,
+                    model_used=result.model_used,
+                    is_final=True,
+                    cache_hit=True,
+                    cost_usd=0.0,
+                )
+                return
+            async with aclosing(
+                self._stream(messages, model, temperature, max_tokens, scope, cache, flight)
+            ) as source:
+                async for chunk in source:
+                    yield chunk
+
+    async def _stream(
+        self,
+        messages: list[Message],
+        model: str,
+        temperature: float,
+        max_tokens: int | None,
+        scope: str,
+        cache: bool,
+        flight: asyncio.Future[LLMResponse],
+    ) -> AsyncGenerator[LLMStreamChunk, None]:
+        entry, similarity = (
+            await self._cache.get(messages, model=model, scope=scope) if cache else (None, None)
+        )
         if entry is not None:
             await self._record_cache_hit(entry.response.cost_usd)
+            flight.set_result(entry.response.model_copy(update={"cost_usd": 0.0}))
             yield LLMStreamChunk(
                 delta=entry.response.content,
                 provider_used=entry.response.provider_used,
@@ -228,7 +331,11 @@ class LLMRouter:
                                 await self._account(result, estimate)
                                 chunk.cost_usd = result.cost_usd
                                 chunk.cost_known = result.cost_known
-                                await self._cache.set(messages, result, model=model, scope=scope)
+                                if cache:
+                                    await self._cache.set(
+                                        messages, result, model=model, scope=scope
+                                    )
+                                flight.set_result(result)
                                 yield chunk
                                 return
                             yield chunk
@@ -316,7 +423,11 @@ class LLMRouter:
                         entry.messages,
                         model=entry.model,
                         scope=self._scope(
-                            entry.messages, entry.temperature, self._limit(entry.max_tokens)
+                            entry.messages,
+                            entry.temperature,
+                            self._limit(entry.max_tokens),
+                            entry.tenant_id,
+                            entry.user_id,
                         ),
                     )
                     if cached is not None:
@@ -328,6 +439,8 @@ class LLMRouter:
                         model=entry.model,
                         temperature=entry.temperature,
                         max_tokens=entry.max_tokens,
+                        tenant_id=entry.tenant_id,
+                        user_id=entry.user_id,
                     )
                     results["warmed"] += 1
                     logger.info("Cache warmed for %s", entry.model)

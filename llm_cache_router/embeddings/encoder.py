@@ -1,21 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib
+import threading
 from typing import Any, Protocol
 
 import numpy as np
-
-_sentence_transformers: Any | None
-try:
-    _sentence_transformers = importlib.import_module("sentence_transformers")
-except ImportError:  # pragma: no cover
-    _sentence_transformers = None
-
-if _sentence_transformers is None:  # pragma: no cover
-    sentence_transformer_class: Any | None = None
-else:
-    sentence_transformer_class = _sentence_transformers.SentenceTransformer
 
 
 class EncoderProtocol(Protocol):
@@ -24,9 +15,13 @@ class EncoderProtocol(Protocol):
 
 class SentenceEncoder:
     def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
-        if sentence_transformer_class is None:  # pragma: no cover
-            raise RuntimeError("sentence-transformers is not installed")
-        self._model: Any = sentence_transformer_class(model_name)
+        try:
+            module = importlib.import_module("sentence_transformers")
+        except ImportError as exc:
+            raise RuntimeError(
+                "Install llm-cache-router[semantic] or set exact_match=True"
+            ) from exc
+        self._model: Any = module.SentenceTransformer(model_name)
 
     def encode(self, text: str) -> np.ndarray:
         embedding = self._model.encode([text], normalize_embeddings=True)[0]
@@ -54,3 +49,28 @@ class HashingEncoder:
         if norm == 0:
             return vec
         return vec / norm
+
+
+class AsyncEncoder:
+    """Load the selected model lazily and serialize its use outside the event loop."""
+
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+        self._lock = threading.Lock()
+        self._model: EncoderProtocol | None = None
+
+    def _encode(self, text: str) -> np.ndarray:
+        with self._lock:
+            if self._model is None:
+                self._model = (
+                    HashingEncoder()
+                    if self.model_name == "hash"
+                    else SentenceEncoder(self.model_name)
+                )
+            vector = self._model.encode(text)
+            if vector.ndim != 1 or vector.size == 0 or not np.isfinite(vector).all():
+                raise ValueError("Invalid embedding")
+            return vector
+
+    async def encode(self, text: str) -> np.ndarray:
+        return await asyncio.to_thread(self._encode, text)

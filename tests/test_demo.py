@@ -19,7 +19,7 @@ async def test_demo_is_offline_and_reuses_cached_response(monkeypatch: pytest.Mo
     async def no_pricing() -> None:
         pytest.fail("The demo must not refresh remote pricing")
 
-    monkeypatch.setattr(encoder, "sentence_transformer_class", no_model)
+    monkeypatch.setattr(encoder, "SentenceEncoder", no_model)
     monkeypatch.setattr(get_pricing_manager(), "ensure_fresh", no_pricing)
     # Even when an API key is present, the demo must never select a real provider.
     monkeypatch.setenv("OPENAI_API_KEY", "unused-demo-test-key")

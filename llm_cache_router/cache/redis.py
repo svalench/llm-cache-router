@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from llm_cache_router.cache.base import CacheBackend
-from llm_cache_router.embeddings.encoder import EncoderProtocol, HashingEncoder, SentenceEncoder
+from llm_cache_router.embeddings.encoder import AsyncEncoder
 from llm_cache_router.models import CacheConfig, CacheEntry, LLMResponse, Message
 
 redis_asyncio: Any
@@ -40,14 +40,7 @@ class RedisSemanticCache(CacheBackend):
         self._timeouts = 0
         self._retries = 0
 
-        self._encoder: EncoderProtocol
-        if config.embedding_model == "hash":
-            self._encoder = HashingEncoder()
-        else:
-            try:
-                self._encoder = SentenceEncoder(config.embedding_model)
-            except Exception:  # pragma: no cover
-                self._encoder = HashingEncoder()
+        self._encoder = AsyncEncoder(config.embedding_model)
 
         if redis_client is not None:
             self._redis = redis_client
@@ -70,12 +63,29 @@ class RedisSemanticCache(CacheBackend):
         if len(query_text.strip()) < self._config.min_query_length:
             return None, None
 
-        ids = await self._redis_call("zrange", self._index_key, 0, -1)
+        if self._config.exact_match:
+            entry_id = self._identity(self._config.key_version, model, scope, query_text)
+            raw = await self._redis_call("get", self._entry_key(entry_id))
+            if not raw:
+                return None, None
+            found = self._entry_from_payload(json.loads(raw))
+            if (
+                found.is_expired(time.time())
+                or found.model != model
+                or found.scope != scope
+                or found.key_version != self._config.key_version
+                or found.query != query_text
+            ):
+                return None, None
+            found.hit_count += 1
+            return found, 1.0
+        start = -self._candidate_k if self._candidate_k and self._candidate_k > 0 else 0
+        ids = await self._redis_call("zrange", self._index_key, start, -1)
         if not ids:
             return None, None
-        candidate_ids = self._pick_candidate_ids(ids)
+        candidate_ids = ids
 
-        query_vec = self._encoder.encode(query_text)
+        query_vec = await self._encoder.encode(self._embedding_text(messages))
         best_score = -1.0
         best_entry: CacheEntry | None = None
         stale_ids: list[str] = []
@@ -93,7 +103,7 @@ class RedisSemanticCache(CacheBackend):
                 continue
             if not self._model_matches(entry.model, model):
                 continue
-            if self._config.exact_match and entry.query != query_text:
+            if len(entry.embedding) != len(query_vec):
                 continue
             if entry.is_expired(now_ts):
                 stale_ids.append(entry_id)
@@ -133,7 +143,9 @@ class RedisSemanticCache(CacheBackend):
         entry = CacheEntry(
             query=query_text,
             response=response.model_copy(deep=True),
-            embedding=self._encoder.encode(query_text).tolist(),
+            embedding=[]
+            if self._config.exact_match
+            else (await self._encoder.encode(self._embedding_text(messages))).tolist(),
             created_at_ts=now_ts,
             ttl=self._config.ttl,
             hit_count=0,
@@ -211,18 +223,15 @@ class RedisSemanticCache(CacheBackend):
                 await self._redis_call("zadd", self._index_key, {entry_id: entry.created_at_ts})
 
     def _entry_id(self, entry: CacheEntry) -> str:
-        identity = json.dumps(
-            [entry.key_version, entry.model, entry.scope, entry.query], ensure_ascii=False
-        )
+        return self._identity(entry.key_version, entry.model, entry.scope, entry.query)
+
+    @staticmethod
+    def _identity(version: str, model: str | None, scope: str, query: str) -> str:
+        identity = json.dumps([version, model, scope, query], ensure_ascii=False)
         return str(uuid.uuid5(uuid.NAMESPACE_DNS, identity))
 
     def _entry_key(self, entry_id: str) -> str:
         return f"{self._namespace}:entry:{entry_id}"
-
-    def _pick_candidate_ids(self, ids: list[str]) -> list[str]:
-        if self._candidate_k is None or self._candidate_k <= 0:
-            return ids
-        return ids[-self._candidate_k :]
 
     @staticmethod
     def _entry_from_payload(payload: dict) -> CacheEntry:
@@ -248,6 +257,7 @@ class RedisSemanticCache(CacheBackend):
 
     async def _redis_call(self, method_name: str, *args, **kwargs):  # noqa: ANN002,ANN003,ANN202
         methods = {
+            "get": self._redis.get,
             "zrange": self._redis.zrange,
             "mget": self._redis.mget,
             "delete": self._redis.delete,

@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import time
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from llm_cache_router.cache.base import CacheBackend
-from llm_cache_router.embeddings.encoder import EncoderProtocol, HashingEncoder, SentenceEncoder
+from llm_cache_router.embeddings.encoder import AsyncEncoder
 from llm_cache_router.models import CacheConfig, CacheEntry, LLMResponse, Message
 
 _qdrant_client: Any | None
@@ -58,7 +59,7 @@ class QdrantSemanticCache(CacheBackend):
                 "Install with: pip install 'llm-cache-router[qdrant]'"
             )
         self._config = config
-        self._dimension = 384
+        self._dimension = 0
         self._collection_name = config.qdrant_collection
         self._client = AsyncQdrantClient(
             url=config.qdrant_url,
@@ -68,14 +69,7 @@ class QdrantSemanticCache(CacheBackend):
         self._collection_ready = False
         self._total_vectors = 0
 
-        self._encoder: EncoderProtocol
-        if config.embedding_model == "hash":
-            self._encoder = HashingEncoder(self._dimension)
-        else:
-            try:
-                self._encoder = SentenceEncoder(config.embedding_model)
-            except Exception:  # pragma: no cover
-                self._encoder = HashingEncoder(self._dimension)
+        self._encoder = AsyncEncoder(config.embedding_model)
 
     async def get(
         self,
@@ -89,7 +83,11 @@ class QdrantSemanticCache(CacheBackend):
             return None, None
 
         await self._ensure_collection()
-        embedding = self._encoder.encode(query_text).tolist()
+        embedding = (
+            [1.0]
+            if self._config.exact_match
+            else (await self._encoder.encode(self._embedding_text(messages))).tolist()
+        )
         qdrant_client: Any = self._client
         search_kwargs: dict[str, Any] = {
             "collection_name": self._collection_name,
@@ -149,11 +147,15 @@ class QdrantSemanticCache(CacheBackend):
             return
 
         await self._ensure_collection()
-        embedding = self._encoder.encode(query_text)
+        embedding = (
+            [1.0]
+            if self._config.exact_match
+            else (await self._encoder.encode(self._embedding_text(messages))).tolist()
+        )
         entry = CacheEntry(
             query=query_text,
             response=response.model_copy(deep=True),
-            embedding=embedding.tolist(),
+            embedding=embedding,
             created_at_ts=time.time(),
             ttl=self._config.ttl,
             hit_count=0,
@@ -176,8 +178,13 @@ class QdrantSemanticCache(CacheBackend):
             collection_name=self._collection_name,
             points=[
                 PointStruct(
-                    id=str(uuid4()),
-                    vector=embedding.tolist(),
+                    id=str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            json.dumps([entry.key_version, entry.model, entry.scope, entry.query]),
+                        )
+                    ),
+                    vector=embedding,
                     payload=payload,
                 )
             ],
@@ -238,7 +245,16 @@ class QdrantSemanticCache(CacheBackend):
         async with self._init_lock:
             if self._collection_ready:
                 return
+            self._dimension = (
+                1 if self._config.exact_match else len(await self._encoder.encode("dimension"))
+            )
             exists = await self._client.collection_exists(collection_name=self._collection_name)
+            if exists and hasattr(self._client, "get_collection"):
+                info = await self._client.get_collection(self._collection_name)
+                if getattr(info.config.params.vectors, "size", None) != self._dimension:
+                    raise ValueError(
+                        "Embedding dimension mismatch. Select a new qdrant_collection."
+                    )
             if not exists:
                 await self._client.create_collection(
                     collection_name=self._collection_name,

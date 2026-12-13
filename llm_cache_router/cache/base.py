@@ -127,6 +127,12 @@ class CacheBackend(ABC):
         return combined
 
     @classmethod
+    def _embedding_text(cls, messages: list[Message]) -> str:
+        # The router already binds history into scope. Preserve the final question
+        # when a long history would otherwise exhaust the encoder token limit.
+        return cls._messages_to_text(messages[-1:])
+
+    @classmethod
     def _messages_to_text(cls, messages: list[Message]) -> str:
         chunks: list[str] = []
         for msg in messages:

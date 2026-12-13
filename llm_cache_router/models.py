@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from importlib.util import find_spec
 from typing import Any, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # OpenAI/Anthropic multimodal: content может быть str или list блоков
 Message: TypeAlias = dict[str, Any]
@@ -36,8 +37,8 @@ class CacheConfig(BaseModel):
 
     backend: str = "memory"
     threshold: float = 0.92
-    ttl: int = 3600
-    max_entries: int = 10_000
+    ttl: int = Field(default=3600, ge=0)
+    max_entries: int = Field(default=10_000, ge=1)
     min_query_length: int = 10
     exact_match: bool = False
     key_version: str = "v1"
@@ -51,6 +52,16 @@ class CacheConfig(BaseModel):
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str | None = None
     qdrant_collection: str = "llm_cache_router"
+
+    @model_validator(mode="after")
+    def select_default_mode(self) -> CacheConfig:
+        if (
+            "exact_match" not in self.model_fields_set
+            and self.embedding_model != "hash"
+            and find_spec("sentence_transformers") is None
+        ):
+            self.exact_match = True
+        return self
 
 
 class TokenUsage(BaseModel):
@@ -93,6 +104,8 @@ class ModelUsageStat(BaseModel):
 
 
 class WarmupEntry(BaseModel):
+    tenant_id: str | None = None
+    user_id: str | None = None
     messages: list[Message]
     model: str
     temperature: float = 0.0
