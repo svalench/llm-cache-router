@@ -111,3 +111,57 @@ async def test_gateway_yaml_missing_key(tmp_path, monkeypatch):
         load_config(cfg)
     monkeypatch.setenv("TEST_ROUTER_KEY", "fake:value")
     assert load_config(cfg).keys["a"] == "fake:value"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("failure,expected", [("budget", 429), ("provider", 502)])
+async def test_gateway_failure_status(stream, failure, expected):
+    cfg = GatewayConfig.model_validate(
+        {
+            "providers": {"openai": {"api_key": "test", "models": ["small"], "retry_attempts": 1}},
+            "keys": {"test": "abc"},
+            "budget": {"daily_usd": 1} if failure == "budget" else None,
+        }
+    )
+    app = create_app(cfg)
+    provider = app.state.router._providers["openai"]
+    await provider._client.aclose()
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(500, text="test fixture")
+
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        r = await client.post(CHAT, headers=AUTH, json=BODY | {"stream": stream})
+        assert r.status_code == expected and "test fixture" not in r.text
+        assert len(calls) == (failure == "provider")
+
+
+async def test_sse_interruption_does_not_finish_or_cache():
+    cfg = GatewayConfig.model_validate(
+        {"providers": {"openai": {"api_key": "test", "models": ["small"]}}, "keys": {"test": "abc"}}
+    )
+    app = create_app(cfg)
+    provider = app.state.router._providers["openai"]
+    await provider._client.aclose()
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+
+    provider._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        for _ in range(2):
+            r = await client.post(CHAT, headers=AUTH, json=BODY | {"stream": True})
+            assert "[DONE]" not in r.text and "partial" in r.text and "interrupted" in r.text
+            assert not app.state.router._flights
+        assert len(calls) == 2

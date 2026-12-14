@@ -81,8 +81,9 @@ class FakeAsyncQdrantClient:
         for point in points:
             storage.append({"id": point.id, "vector": point.vector, "payload": dict(point.payload)})
 
-    async def delete_collection(self, collection_name: str) -> None:
-        self.collections.pop(collection_name, None)
+    async def delete(self, collection_name: str, points_selector: dict) -> None:
+        assert points_selector == {"filter": {"must": []}}
+        self.collections[collection_name].clear()
 
     async def count(self, collection_name: str, exact: bool = True) -> SimpleNamespace:
         del exact
@@ -108,6 +109,10 @@ async def test_qdrant_cache_unit_flow(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(qdrant_module, "VectorParams", FakeVectorParams)
     monkeypatch.setattr(qdrant_module, "PointStruct", FakePointStruct)
 
+    monkeypatch.setattr(qdrant_module, "Filter", dict)
+    monkeypatch.setattr(qdrant_module, "FilterSelector", dict)
+    monkeypatch.setattr(qdrant_module, "FieldCondition", dict)
+    monkeypatch.setattr(qdrant_module, "MatchValue", dict)
     cache = qdrant_module.QdrantSemanticCache(
         CacheConfig(
             backend="qdrant",
@@ -188,3 +193,34 @@ async def test_qdrant_cache_model_isolation(monkeypatch: pytest.MonkeyPatch) -> 
         "_build_query_filter",
         original_build_filter,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,dimension,expected", [(409, 1, None), (409, 7, ValueError), (500, 1, RuntimeError)]
+)
+async def test_concurrent_collection_creation_checks_schema(
+    monkeypatch, status, dimension, expected
+):
+    class ConcurrentClient(FakeAsyncQdrantClient):
+        async def create_collection(self, **kwargs):
+            error = RuntimeError("create failed")
+            error.status_code = status
+            raise error
+
+        async def get_collection(self, name):
+            vectors = SimpleNamespace(size=dimension)
+            return SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(vectors=vectors)))
+
+    monkeypatch.setattr(qdrant_module, "AsyncQdrantClient", ConcurrentClient)
+    monkeypatch.setattr(qdrant_module, "Distance", FakeDistance)
+    monkeypatch.setattr(qdrant_module, "VectorParams", FakeVectorParams)
+    backend = qdrant_module.QdrantSemanticCache(CacheConfig(exact_match=True))
+    if expected is not None:
+        with pytest.raises(expected):
+            await backend._ensure_collection()
+        assert not backend._collection_ready
+    else:
+        await backend._ensure_collection()
+        assert backend._collection_ready
+    await backend.close()

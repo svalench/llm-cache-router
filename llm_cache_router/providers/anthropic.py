@@ -113,12 +113,16 @@ class AnthropicProvider(LLMProvider):
             async for line in response.aiter_lines():
                 if not line:
                     continue
-                if line.startswith("event: "):
-                    event_type = line[7:].strip()
+                if line.startswith("event:"):
+                    event_type = line[6:].strip()
                     continue
-                if not line.startswith("data: "):
+                if not line.startswith("data:"):
                     continue
-                data = json.loads(line[6:])
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                data = json.loads(raw)
+                event_type = data.get("type", event_type)
                 if event_type == "message_start":
                     usage = data.get("message", {}).get("usage", {})
                     input_tokens = int(usage.get("input_tokens", input_tokens))

@@ -67,6 +67,7 @@ class QdrantSemanticCache(CacheBackend):
         )
         self._init_lock = asyncio.Lock()
         self._collection_ready = False
+        self._time_index_ready = False
         self._total_vectors = 0
 
         self._encoder = AsyncEncoder(config.embedding_model)
@@ -197,13 +198,10 @@ class QdrantSemanticCache(CacheBackend):
 
     async def clear(self) -> None:
         await self._ensure_collection()
-        await self._client.delete_collection(collection_name=self._collection_name)
-        await self._client.create_collection(
+        # Keep collection metadata and indexes intact for other workers.
+        await self._client.delete(
             collection_name=self._collection_name,
-            vectors_config=VectorParams(
-                size=self._dimension,
-                distance=Distance.COSINE,
-            ),
+            points_selector=FilterSelector(filter=Filter(must=[])),
         )
         self._total_vectors = 0
 
@@ -249,20 +247,27 @@ class QdrantSemanticCache(CacheBackend):
                 1 if self._config.exact_match else len(await self._encoder.encode("dimension"))
             )
             exists = await self._client.collection_exists(collection_name=self._collection_name)
+            if not exists:
+                try:
+                    await self._client.create_collection(
+                        collection_name=self._collection_name,
+                        vectors_config=VectorParams(
+                            size=self._dimension,
+                            distance=Distance.COSINE,
+                        ),
+                    )
+                except Exception as exc:
+                    # Only a competing creator may be accepted, and only after
+                    # checking the collection's actual vector size.
+                    if getattr(exc, "status_code", None) != 409:
+                        raise
+                    exists = True
             if exists and hasattr(self._client, "get_collection"):
                 info = await self._client.get_collection(self._collection_name)
                 if getattr(info.config.params.vectors, "size", None) != self._dimension:
                     raise ValueError(
                         "Embedding dimension mismatch. Select a new qdrant_collection."
                     )
-            if not exists:
-                await self._client.create_collection(
-                    collection_name=self._collection_name,
-                    vectors_config=VectorParams(
-                        size=self._dimension,
-                        distance=Distance.COSINE,
-                    ),
-                )
             self._total_vectors = await self._count_vectors()
             self._collection_ready = True
 
@@ -273,6 +278,20 @@ class QdrantSemanticCache(CacheBackend):
     async def _evict_oldest(self, count: int) -> None:
         if count <= 0:
             return
+        # Remote Qdrant requires an indexed numeric payload for order_by.
+        # Create it lazily, including for collections created by older releases.
+        async with self._init_lock:
+            if not self._time_index_ready:
+                info = await self._client.get_collection(self._collection_name)
+                if "created_at_ts" not in (info.payload_schema or {}):
+                    await self._client.create_payload_index(
+                        collection_name=self._collection_name,
+                        field_name="created_at_ts",
+                        field_schema="float",
+                        wait=True,
+                    )
+                self._time_index_ready = True
+
         results, _ = await self._client.scroll(
             collection_name=self._collection_name,
             limit=count,

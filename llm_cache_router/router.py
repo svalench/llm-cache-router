@@ -245,9 +245,12 @@ class LLMRouter:
         max_tokens: int | None,
         scope: str,
         cache: bool,
+        refresh: bool = False,
     ) -> LLMResponse:
         entry, similarity = (
-            await self._cache.get(messages, model=model, scope=scope) if cache else (None, None)
+            await self._cache.get(messages, model=model, scope=scope)
+            if cache and not refresh
+            else (None, None)
         )
         if entry is not None:
             await self._record_cache_hit(entry.response.cost_usd)
@@ -311,7 +314,7 @@ class LLMRouter:
         with self._flight(messages, model, scope, cache) as (flight, leader):
             if not leader:
                 result = await self._shared(flight)
-                yield LLMStreamChunk(
+                final = LLMStreamChunk(
                     delta=result.content,
                     finish_reason=result.finish_reason,
                     provider_used=result.provider_used,
@@ -320,12 +323,20 @@ class LLMRouter:
                     cache_hit=True,
                     cost_usd=0.0,
                 )
-                return
-            async with aclosing(
-                self._stream(messages, model, temperature, max_tokens, scope, cache, flight)
-            ) as source:
-                async for chunk in source:
-                    yield chunk
+            else:
+                async with aclosing(
+                    self._stream(messages, model, temperature, max_tokens, scope, cache, flight)
+                ) as source:
+                    async for chunk in source:
+                        if chunk.is_final:
+                            final = chunk
+                            break
+                        yield chunk
+                    else:
+                        raise IncompleteStreamError("Missing completion signal")
+        # A caller may stop reading immediately after the final event. Settle the
+        # reservation, close the upstream generator and release followers first.
+        yield final
 
     async def _retry_stream(
         self,
@@ -522,40 +533,48 @@ class LLMRouter:
         concurrency: int = 5,
         skip_cached: bool = True,
     ) -> dict[str, int]:
+        if concurrency < 1:
+            raise ValueError("concurrency must be positive")
         semaphore = asyncio.Semaphore(concurrency)
         results = {"warmed": 0, "skipped": 0, "failed": 0}
 
         async def _warm_one(entry: WarmupEntry) -> None:
             async with semaphore:
-                if skip_cached:
-                    cached, _ = await self._cache.get(
-                        entry.messages,
-                        model=self._resolve(entry.messages, entry.model),
-                        scope=self._scope(
-                            entry.messages,
-                            entry.temperature,
-                            self._limit(entry.max_tokens),
-                            entry.tenant_id,
-                            entry.user_id,
-                        ),
-                    )
-                    if cached is not None:
+                try:
+                    if (
+                        len(self._cache._messages_to_text(entry.messages).strip())
+                        < self._config.min_query_length
+                    ):
                         results["skipped"] += 1
                         return
-                try:
-                    await self.complete(
-                        messages=entry.messages,
-                        model=entry.model,
-                        temperature=entry.temperature,
-                        max_tokens=entry.max_tokens,
-                        tenant_id=entry.tenant_id,
-                        user_id=entry.user_id,
-                    )
+                    if skip_cached:
+                        response = await self.complete(**entry.model_dump())
+                        if response.cache_hit:
+                            results["skipped"] += 1
+                            return
+                    else:
+                        model = self._resolve(entry.messages, entry.model)
+                        limit = self._limit(entry.max_tokens)
+                        scope = self._scope(
+                            entry.messages, entry.temperature, limit, entry.tenant_id, entry.user_id
+                        )
+                        await self._increment_total_requests()
+                        response = await self._complete(
+                            entry.messages,
+                            model,
+                            entry.temperature,
+                            limit,
+                            scope,
+                            cache=True,
+                            refresh=True,
+                        )
+                    if not response.content or response.finish_reason != "stop":
+                        results["failed"] += 1
+                        return
                     results["warmed"] += 1
-                    logger.info("Cache warmed for %s", entry.model)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     results["failed"] += 1
-                    logger.warning("Warmup failed for entry: %s", exc)
+                    logger.warning("Warmup failed: %s", type(exc).__name__)
 
         await asyncio.gather(*[_warm_one(entry) for entry in entries])
         return results
