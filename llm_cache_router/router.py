@@ -155,6 +155,7 @@ class LLMRouter:
         ):
             context[-1].pop("content")
         material = [
+            "completion-v2",
             tenant_id,
             user_id,
             context,
@@ -317,6 +318,10 @@ class LLMRouter:
                 final = LLMStreamChunk(
                     delta=result.content,
                     finish_reason=result.finish_reason,
+                    provider_finish_reason=result.provider_finish_reason,
+                    cost_known=result.cost_known,
+                    input_tokens=result.input_tokens,
+                    output_tokens=result.output_tokens,
                     provider_used=result.provider_used,
                     model_used=result.model_used,
                     is_final=True,
@@ -398,6 +403,11 @@ class LLMRouter:
             flight.set_result(entry.response.model_copy(update={"cost_usd": 0.0}))
             yield LLMStreamChunk(
                 delta=entry.response.content,
+                finish_reason=entry.response.finish_reason,
+                provider_finish_reason=entry.response.provider_finish_reason,
+                cost_known=entry.response.cost_known,
+                input_tokens=entry.response.input_tokens,
+                output_tokens=entry.response.output_tokens,
                 provider_used=entry.response.provider_used,
                 model_used=entry.response.model_used,
                 is_final=True,
@@ -436,6 +446,7 @@ class LLMRouter:
                                 result = LLMResponse(
                                     content="".join(parts),
                                     finish_reason=chunk.finish_reason,
+                                    provider_finish_reason=chunk.provider_finish_reason,
                                     provider_used=name,
                                     model_used=actual,
                                     input_tokens=chunk.input_tokens or 0,

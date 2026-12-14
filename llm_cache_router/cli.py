@@ -38,7 +38,10 @@ def main() -> None:
     elif args.command == "pricing-sync":
         from llm_cache_router.pricing.manager import get_pricing_manager
 
-        asyncio.run(get_pricing_manager().sync_and_save())
+        try:
+            asyncio.run(get_pricing_manager().sync_and_save())
+        except (RuntimeError, OSError) as exc:
+            parser.error(str(exc))
         print("pricing.json synced successfully")
 
 

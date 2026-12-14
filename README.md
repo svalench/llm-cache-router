@@ -72,7 +72,7 @@ One async API. Six named providers plus OpenAI-compatible endpoints. Three cache
 - **Typed** — Pydantic v2 models everywhere, fully typed public API.
 - **Tested** — unit tests covering router, cache (incl. multimodal keys, model isolation, invalidation, key versioning), strategies, embeddings, providers, retry, warmup, HTTP middleware, and the offline demo.
 
-> **0.6.1** fixes cache refresh, Qdrant eviction, stream accounting and provider response parsing. See the [changelog and migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) for [smart routing and the OpenAI-compatible text gateway](#gateway-and-smart-routing).
+> **0.6.2** corrects provider finish reasons, cached stream usage and pricing refresh. Existing cache entries are ignored after upgrading because earlier versions could store partial responses. See the [changelog and migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) for [smart routing and the OpenAI-compatible text gateway](#gateway-and-smart-routing).
 
 ## Installation
 
@@ -283,7 +283,7 @@ print(results)  # {"warmed": 2, "skipped": 0, "failed": 0}
 |---|---|
 | SMART | Selects a configured tier locally from request complexity and operator policy. |
 | `CHEAPEST_FIRST` | Compares input prices for the requested model across providers. |
-| `FASTEST_FIRST` | Picks the provider with the lowest observed latency (EMA). |
+| `FASTEST_FIRST` | Picks the provider with the lowest observed latency (EMA). Every tenth selection can sample an unmeasured alternative using the original request. |
 | `FALLBACK_CHAIN` | Tries providers in order, falls back on error/timeout. |
 
 ```python
@@ -566,7 +566,7 @@ MIT — see [LICENSE](LICENSE) for details.
 
 **llm-cache-router** — Python-библиотека в статусе beta для семантического кэширования LLM-запросов, мульти-провайдер роутинга и учёта стоимости. Кэш позволяет повторно использовать ответы без вызова провайдера; экономия зависит от нагрузки и настроек, подтверждённого production-бенчмарка здесь нет. Поддерживаются OpenAI, Anthropic, Gemini, Ollama, MiniMax, Qwen и OpenAI-compatible endpoints, три бэкенда кэша (in-memory / Redis / Qdrant), инвалидация и версионирование ключей, точное совпадение, стриминг и FastAPI-middleware с Prometheus-метриками. Бюджет резервируется до запроса. Для общих счётчиков на одном сервере доступен SQLite.
 
-В **v0.6.1** исправлены обновление кэша, вытеснение записей в Qdrant, учёт бюджета при потоковых ответах и разбор ответов провайдеров.
+В **v0.6.2** исправлены обработка неполных ответов, учёт токенов и обновление цен. После обновления кэш прогревается заново.
 
 **Установка:**
 
