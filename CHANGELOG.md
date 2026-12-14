@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- Replay labeled JSONL with the offline evaluate command. Compare exact matching with semantic thresholds, inspect false hits by ID and validate a candidate on a separate holdout.
+- Report cache source in the SDK and X-Cache-Source header. Track lookup hit rate separately from request coalescing, bypasses, cache failures, provider attempts, savings and latency in SDK statistics and Prometheus.
+- Choose strict cache handling (the default) or opt in to bypass for transient storage outages. Set a per-operation timeout for cache reads and writes.
+- Include a bilingual FAQ example, sample report, and automated evaluation with a pinned multilingual encoder.
+
+### Compatibility
+- Existing cache_hit, X-Cache and legacy counters retain their previous semantics. Use lookup_hit_rate for the fraction of completed cache lookups that hit.
+- No automatic encoder download in evaluate. Prefetch local weights for semantic runs or use --exact-only.
+- Verify PyPI availability with pip before installing all runtime extras.
+
 ## [0.6.2] - 2026-12-14
 
 ### Fixed

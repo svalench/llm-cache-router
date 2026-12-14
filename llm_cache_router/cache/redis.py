@@ -17,11 +17,13 @@ redis_asyncio: Any
 RedisOperationError: type[Exception]
 try:
     import redis.asyncio as _redis_asyncio
+    from redis.exceptions import AuthenticationError, AuthorizationError
     from redis.exceptions import RedisError as _RedisOperationError
 
     redis_asyncio = _redis_asyncio
     RedisOperationError = _RedisOperationError
 except ImportError:  # pragma: no cover
+    AuthenticationError = AuthorizationError = PermissionError  # type: ignore[misc,assignment]
     redis_asyncio = None
     RedisOperationError = Exception
 
@@ -280,6 +282,8 @@ class RedisSemanticCache(CacheBackend):
                     call(*args, **kwargs),
                     timeout=self._command_timeout_sec,
                 )
+            except (AuthenticationError, AuthorizationError):
+                raise
             except TimeoutError:
                 self._timeouts += 1
                 if attempt_num >= max_attempts:

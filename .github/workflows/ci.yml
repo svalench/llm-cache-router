@@ -35,6 +35,26 @@ jobs:
           TRANSFORMERS_OFFLINE: "1"
         run: uv run --with django --with opentelemetry-sdk pytest tests/ -v --tb=short --cov=llm_cache_router --cov-branch --cov-report=xml --cov-report=json
 
+      - name: Cache pinned multilingual evaluation weights
+        if: matrix.python-version == '3.12'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub/models--sentence-transformers--paraphrase-multilingual-MiniLM-L12-v2
+          key: multilingual-minilm-e8f8c211226b894fcb81acc59f3b34ba3efd5f42
+      - name: Test offline RU and EN evaluation with pinned weights
+        if: matrix.python-version == '3.12'
+        run: |
+          MODEL=$(uv run --locked python - <<'PYTHON'
+          from huggingface_hub import snapshot_download
+          print(snapshot_download(
+              "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+              revision="e8f8c211226b894fcb81acc59f3b34ba3efd5f42",
+              allow_patterns=["*.json","model.safetensors","1_Pooling/config.json"],
+          ))
+          PYTHON
+          )
+          uv run --locked python -I tests/smoke_evaluation.py --encoder "$MODEL"
+
       - name: Save coverage report
         uses: actions/upload-artifact@v4
         with:

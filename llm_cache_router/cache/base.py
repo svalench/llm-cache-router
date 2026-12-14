@@ -144,3 +144,16 @@ class CacheBackend(ABC):
             escaped_content = json.dumps(normalized, ensure_ascii=False)[1:-1]
             chunks.append(f"{escaped_role}:{escaped_content}")
         return "\n".join(chunks).strip()
+
+
+def request_context(messages: list[Message], exact: bool) -> list[Message]:
+    # Keep history and non-text messages strictly separated even in semantic mode.
+    context = [dict(msg) for msg in messages]
+    if (
+        context
+        and not exact
+        and context[-1].get("role") == "user"
+        and isinstance(context[-1].get("content"), str)
+    ):
+        context[-1].pop("content")
+    return context

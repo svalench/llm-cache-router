@@ -79,6 +79,28 @@ def build_prometheus_metrics(
     snapshot = router.metrics_snapshot()
     lines: list[str] = []
 
+    for key in (
+        "exact_hits",
+        "semantic_hits",
+        "lookup_misses",
+        "cache_bypasses",
+        "coalesced_requests",
+        "provider_calls",
+        "cache_errors",
+        "cache_read_errors",
+        "cache_write_errors",
+        "unknown_cost_requests",
+    ):
+        _append_metric(lines, f"llm_router_{key}_total", "counter", snapshot[key])
+    for key in (
+        "lookup_hit_rate",
+        "latency_p50_ms",
+        "latency_p95_ms",
+        "cache_saved_usd",
+        "coalesced_saved_usd",
+    ):
+        _append_optional_metric(lines, f"llm_router_{key}", "gauge", snapshot[key])
+
     _append_metric(lines, "llm_router_requests_total", "counter", snapshot["total_requests"])
     _append_metric(lines, "llm_router_cache_hits_total", "counter", snapshot["cache_hits"])
     _append_metric(lines, "llm_router_cache_misses_total", "counter", snapshot["cache_misses"])

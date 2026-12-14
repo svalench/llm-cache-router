@@ -213,7 +213,10 @@ def create_app(config: GatewayConfig) -> FastAPI:
                         ],
                         "usage": usage(result.input_tokens, result.output_tokens),
                     },
-                    headers={"X-Cache": "HIT" if result.cache_hit else "MISS"},
+                    headers={
+                        "X-Cache": "HIT" if result.cache_hit else "MISS",
+                        "X-Cache-Source": result.cache_source,
+                    },
                 )
             source = router.stream(**options)
             first = await anext(source)
@@ -268,6 +271,7 @@ def create_app(config: GatewayConfig) -> FastAPI:
             media_type="text/event-stream",
             headers={
                 "X-Cache": "HIT" if first.cache_hit else "MISS",
+                "X-Cache-Source": first.cache_source,
                 "Cache-Control": "no-store",
                 "X-Accel-Buffering": "no",
             },

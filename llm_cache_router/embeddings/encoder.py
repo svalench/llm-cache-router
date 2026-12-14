@@ -14,14 +14,18 @@ class EncoderProtocol(Protocol):
 
 
 class SentenceEncoder:
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2", *, local_only: bool = False) -> None:
         try:
             module = importlib.import_module("sentence_transformers")
         except ImportError as exc:
             raise RuntimeError(
                 "Install llm-cache-router[semantic] or set exact_match=True"
             ) from exc
-        self._model: Any = module.SentenceTransformer(model_name)
+        self._model: Any = (
+            module.SentenceTransformer(model_name, local_files_only=True, device="cpu")
+            if local_only
+            else module.SentenceTransformer(model_name)
+        )
 
     def encode(self, text: str) -> np.ndarray:
         embedding = self._model.encode([text], normalize_embeddings=True)[0]
@@ -54,10 +58,10 @@ class HashingEncoder:
 class AsyncEncoder:
     """Load the selected model lazily and serialize its use outside the event loop."""
 
-    def __init__(self, model_name: str):
+    def __init__(self, model_name: str, *, model: EncoderProtocol | None = None):
         self.model_name = model_name
         self._lock = threading.Lock()
-        self._model: EncoderProtocol | None = None
+        self._model: EncoderProtocol | None = model
 
     def _encode(self, text: str) -> np.ndarray:
         with self._lock:
