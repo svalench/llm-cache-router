@@ -62,6 +62,8 @@ class LLMProvider(ABC):
         response = await self.complete(messages, model, temperature, max_tokens)
         yield LLMStreamChunk(
             delta=response.content,
+            finish_reason=response.finish_reason,
+            provider_finish_reason=response.provider_finish_reason,
             provider_used=response.provider_used,
             model_used=response.model_used,
             is_final=True,

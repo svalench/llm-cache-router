@@ -16,6 +16,18 @@ from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
 
+def _finish(reason: str | None) -> str:
+    if reason in ("STOP",):
+        return "stop"
+    if reason == "MAX_TOKENS":
+        return "length"
+    return (
+        "content_filter"
+        if reason in ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "refusal")
+        else "unknown"
+    )
+
+
 class GeminiProvider(LLMProvider):
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
@@ -78,9 +90,8 @@ class GeminiProvider(LLMProvider):
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
                 content=candidate,
-                finish_reason="length"
-                if data["candidates"][0].get("finishReason") == "MAX_TOKENS"
-                else "stop",
+                finish_reason=_finish(data["candidates"][0].get("finishReason")),
+                provider_finish_reason=data["candidates"][0].get("finishReason"),
                 provider_used="gemini",
                 model_used=model,
                 input_tokens=usage.get("promptTokenCount", 0),
@@ -149,7 +160,8 @@ class GeminiProvider(LLMProvider):
                     provider_used="gemini",
                     model_used=model,
                     is_final=is_final,
-                    finish_reason="length" if finish_reason == "MAX_TOKENS" else "stop",
+                    finish_reason=_finish(finish_reason) if is_final else "stop",
+                    provider_finish_reason=finish_reason,
                     input_tokens=input_tokens if is_final else None,
                     output_tokens=output_tokens if is_final else None,
                 )

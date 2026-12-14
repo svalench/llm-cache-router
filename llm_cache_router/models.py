@@ -78,6 +78,7 @@ class LLMResponse(BaseModel):
     cache_similarity: float | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    provider_finish_reason: str | None = None
     finish_reason: str = "stop"
     cost_known: bool = True
     cost_usd: float = 0.0
@@ -92,6 +93,7 @@ class LLMStreamChunk(BaseModel):
     is_final: bool = False
     input_tokens: int | None = None
     output_tokens: int | None = None
+    provider_finish_reason: str | None = None
     finish_reason: str = "stop"
     cost_known: bool = True
     cost_usd: float | None = None

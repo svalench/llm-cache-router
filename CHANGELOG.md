@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-14
+
+### Fixed
+- Preserve Gemini and Anthropic finish reasons and exclude filtered, incomplete and unknown outcomes from cache writes. The updated cache scope ignores previous entries, so expect a cold cache on upgrade.
+- Preserve token counts and cost status on cached and coalesced streams. Reuse costs zero for the current call.
+- Fail pricing-sync on unsuccessful or invalid updates, replace files atomically and back off automatic refresh for 30 seconds after failure.
+- Give unmeasured FASTEST_FIRST providers a sampling opportunity every tenth selection without generating additional calls.
+
+### Tests
+- Exercise Django, OpenTelemetry, local Redis, Qdrant, the installed gateway and load in CI. Wait for the release wheel to appear on the PyPI index before verifying the installation.
+
 ## [0.6.1] - 2026-12-14
 
 ### Fixed

@@ -33,7 +33,7 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
-        run: uv run pytest tests/ -v --tb=short --cov=llm_cache_router --cov-branch --cov-report=xml --cov-report=json
+        run: uv run --with django --with opentelemetry-sdk pytest tests/ -v --tb=short --cov=llm_cache_router --cov-branch --cov-report=xml --cov-report=json
 
       - name: Save coverage report
         uses: actions/upload-artifact@v4
@@ -118,3 +118,25 @@ jobs:
         run: |
           uv export --locked --all-extras --no-emit-project --no-hashes --format requirements-txt > audit-requirements.txt
           uvx pip-audit -r audit-requirements.txt --no-deps --disable-pip
+
+  integration:
+    name: Installed gateway, Redis, Qdrant and load
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime and test services
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-server
+          python -m pip install ".[gateway,redis,qdrant]" openai
+      - name: Test installed package against local services
+        env:
+          NO_PROXY: localhost,127.0.0.1
+        run: |
+          python -I tests/smoke_gateway.py
+          python -I tests/smoke_backends.py
+          python -I tests/smoke_load.py

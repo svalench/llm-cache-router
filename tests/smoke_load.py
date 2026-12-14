@@ -3,6 +3,7 @@
 import asyncio
 import json
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -122,7 +123,9 @@ def main():
         Path(work, "router.yaml").write_text(yaml.safe_dump(config))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         gateway = subprocess.Popen(
-            ["llm-cache-router", "serve", "--port", "8898"], cwd=work, stdout=subprocess.DEVNULL
+            [sys.executable, "-I", "-m", "llm_cache_router.cli", "serve", "--port", "8898"],
+            cwd=work,
+            stdout=subprocess.DEVNULL,
         )
         try:
             asyncio.run(exercise())

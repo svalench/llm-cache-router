@@ -15,6 +15,18 @@ from llm_cache_router.providers.registry import register_provider
 from llm_cache_router.retry import with_retry
 
 
+def _finish(reason: str | None) -> str:
+    if reason in ("end_turn", "stop_sequence"):
+        return "stop"
+    if reason == "max_tokens":
+        return "length"
+    return (
+        "content_filter"
+        if reason in ("SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "refusal")
+        else "unknown"
+    )
+
+
 class AnthropicProvider(LLMProvider):
     def __init__(self, config: ProviderConfig) -> None:
         super().__init__(config)
@@ -65,7 +77,8 @@ class AnthropicProvider(LLMProvider):
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
                 content="".join(text_parts),
-                finish_reason="length" if data.get("stop_reason") == "max_tokens" else "stop",
+                finish_reason=_finish(data.get("stop_reason")),
+                provider_finish_reason=data.get("stop_reason"),
                 provider_used="anthropic",
                 model_used=model,
                 input_tokens=usage.get("input_tokens", 0),
@@ -97,7 +110,7 @@ class AnthropicProvider(LLMProvider):
         input_tokens = 0
         output_tokens = 0
         final_emitted = False
-        finish_reason = "stop"
+        reason = None
         async with self._client.stream(
             "POST",
             f"{self._base_url}/messages",
@@ -136,8 +149,7 @@ class AnthropicProvider(LLMProvider):
                             is_final=False,
                         )
                 elif event_type == "message_delta":
-                    if data.get("delta", {}).get("stop_reason") == "max_tokens":
-                        finish_reason = "length"
+                    reason = data.get("delta", {}).get("stop_reason") or reason
                     usage = data.get("usage", {})
                     output_tokens = int(usage.get("output_tokens", output_tokens))
                 elif event_type == "message_stop":
@@ -147,7 +159,8 @@ class AnthropicProvider(LLMProvider):
                         provider_used="anthropic",
                         model_used=model,
                         is_final=True,
-                        finish_reason=finish_reason,
+                        finish_reason=_finish(reason),
+                        provider_finish_reason=reason,
                         input_tokens=input_tokens,
                         output_tokens=output_tokens,
                     )
