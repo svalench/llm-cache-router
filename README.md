@@ -72,7 +72,7 @@ One async API. Six named providers plus OpenAI-compatible endpoints. Three cache
 - **Typed** — Pydantic v2 models everywhere, fully typed public API.
 - **Tested** — unit tests covering router, cache (incl. multimodal keys, model isolation, invalidation, key versioning), strategies, embeddings, providers, retry, warmup, HTTP middleware, and the offline demo.
 
-> **0.6.0** adds [smart routing and an OpenAI-compatible text gateway](#gateway-and-smart-routing). Read the [migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) before upgrading.
+> **0.6.1** fixes cache refresh, Qdrant eviction, stream accounting and provider response parsing. See the [changelog and migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) for [smart routing and the OpenAI-compatible text gateway](#gateway-and-smart-routing).
 
 ## Installation
 
@@ -566,7 +566,7 @@ MIT — see [LICENSE](LICENSE) for details.
 
 **llm-cache-router** — Python-библиотека в статусе beta для семантического кэширования LLM-запросов, мульти-провайдер роутинга и учёта стоимости. Кэш позволяет повторно использовать ответы без вызова провайдера; экономия зависит от нагрузки и настроек, подтверждённого production-бенчмарка здесь нет. Поддерживаются OpenAI, Anthropic, Gemini, Ollama, MiniMax, Qwen и OpenAI-compatible endpoints, три бэкенда кэша (in-memory / Redis / Qdrant), инвалидация и версионирование ключей, точное совпадение, стриминг и FastAPI-middleware с Prometheus-метриками. Бюджет резервируется до запроса. Для общих счётчиков на одном сервере доступен SQLite.
 
-**v0.6.0** — автоматический выбор модели, шлюз для текстовых запросов OpenAI, разделение кэша по клиентам и предварительное резервирование бюджета.
+В **v0.6.1** исправлены обновление кэша, вытеснение записей в Qdrant, учёт бюджета при потоковых ответах и разбор ответов провайдеров.
 
 **Установка:**
 

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-14
+
+### Fixed
+- Create the Qdrant timestamp index before evicting old entries, handle concurrent collection initialization and preserve indexes when clearing the cache.
+- Replace existing in-memory semantic cache entries on refresh and honor `skip_cached=False` during warmup. Reject invalid warmup inputs and concurrency settings.
+- Settle the budget reservation and remove the in-flight request before yielding the final stream event, even when the caller stops reading there.
+- Handle multipart Gemini responses and accept server-sent events without a space after the data field delimiter.
+
+### Added
+- Add 62 regression tests and standalone checks for Redis, Qdrant and concurrent gateway traffic.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
