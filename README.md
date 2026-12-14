@@ -35,6 +35,8 @@
 - [Supported Providers](#supported-providers)
 - [Architecture](#architecture)
 - [Development](#development)
+- [Offline cache evaluation](#offline-cache-evaluation)
+- [Cache failure policy and metrics](#cache-failure-policy-and-metrics)
 - [Roadmap](#roadmap)
 - [Contributing](#contributing)
 - [License](#license)
@@ -72,7 +74,7 @@ One async API. Six named providers plus OpenAI-compatible endpoints. Three cache
 - **Typed** — Pydantic v2 models everywhere, fully typed public API.
 - **Tested** — unit tests covering router, cache (incl. multimodal keys, model isolation, invalidation, key versioning), strategies, embeddings, providers, retry, warmup, HTTP middleware, and the offline demo.
 
-> **0.6.2** corrects provider finish reasons, cached stream usage and pricing refresh. Existing cache entries are ignored after upgrading because earlier versions could store partial responses. See the [changelog and migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) for [smart routing and the OpenAI-compatible text gateway](#gateway-and-smart-routing).
+> **0.7.0** adds [offline cache evaluation](#offline-cache-evaluation), [detailed metrics and cache failure handling](#cache-failure-policy-and-metrics). See the [changelog and migration notes](https://github.com/svalench/llm-cache-router/blob/main/CHANGELOG.md) for [smart routing and the OpenAI-compatible text gateway](#gateway-and-smart-routing).
 
 ## Installation
 
@@ -252,6 +254,53 @@ async for chunk in router.stream(
     if chunk.is_final:
         print(f"\nprovider={chunk.provider_used} cost=${chunk.cost_usd:.6f}")
 ```
+
+## Offline cache evaluation
+
+Run the [bilingual example](https://github.com/svalench/llm-cache-router/tree/0.7.0/examples/cache-evaluation) from a checkout. The [example report](https://github.com/svalench/llm-cache-router/blob/0.7.0/examples/cache-evaluation/report.json) records results on a small synthetic dataset. It cannot predict production accuracy or costs.
+
+```bash
+llm-cache-router evaluate --input examples/cache-evaluation/faq.jsonl --exact-only
+# For semantic runs, install the semantic extra and prefetch trusted weights once.
+python -m pip install 'llm-cache-router[semantic]==0.7.0'
+MODEL=$(python -c 'from huggingface_hub import snapshot_download; print(snapshot_download("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",revision="e8f8c211226b894fcb81acc59f3b34ba3efd5f42",allow_patterns=["*.json","model.safetensors","1_Pooling/config.json"]))')
+llm-cache-router evaluate --input examples/cache-evaluation/faq.jsonl --encoder "$MODEL" --thresholds 0.85,0.90,0.92,0.95 --output report.json
+```
+
+The prefetch step needs network access. Evaluation uses only local weights, sends no requests to model providers and never connects to a production cache. The default encoder name is `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`. Select the encoder you intend to deploy. The explicit `--encoder hash` mode only exercises the pipeline and cannot recommend a threshold.
+
+Use one JSON object per line. Give each request a unique, non-sensitive ID. Requests in a group must be able to share the same answer within the same access context. Use distinct groups for hard negatives such as different roles, quantities and negated questions.
+
+```json
+{"id":"q1","group":"refund","split":"calibration","model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"How do I request a refund?"}],"tenant_id":"demo","input_tokens":24,"output_tokens":80}
+```
+
+- Required fields are `id`, `model` and a nonempty array of text `messages`. Rows without a `group` are counted separately and excluded. Explicit one-item groups can serve as negative examples. Optional fields include `tenant_id`, `user_id`, `temperature`, `max_tokens` and token counts. Use provider/model names for price lookup.
+- Each split and threshold starts with a fresh memory cache. Requests run in file order with the same model, history, parameter and access boundaries as the router. Each miss simulates one upstream call and inserts its reference group if eligible. Missed opportunities count misses with an earlier stored answer from the same group and context.
+- Precision means correct hits divided by hits, or null without hits. Lookup p50 and p95 measure local searches in milliseconds. Estimated savings include only correct hits and require known bundled prices and supplied token counts. Results include false-hit IDs, never messages or group names.
+- Put independent cases in `validation`. The default split is `calibration`. Among thresholds with zero observed false hits on calibration, prefer the most correct hits, then the higher threshold. Report a candidate only if it improves over exact matching on both splits and has no validation errors. Review individual errors before deployment. Small samples can easily miss rare mistakes.
+
+## Cache failure policy and metrics
+
+```python
+from llm_cache_router import CacheConfig
+cache = CacheConfig(backend="redis", exact_match=True,
+                    on_error="bypass", operation_timeout=1.0)
+```
+
+The default `on_error="raise"` propagates errors. The optional timeout in seconds applies separately to read and write operations, including retries. In bypass mode, transient transport failures on reads skip the cache for that request and still require budget approval. Write failures return the completed answer without calling the provider again. Authorization, configuration, accounting and cancellation errors propagate. Invalidation and clear operations stay strict.
+
+The SDK field `cache_source` and the gateway header `X-Cache-Source` distinguish `provider`, `exact`, `semantic`, `coalesced`, `bypass` and `cache_error`. SSE headers describe the first chunk. A late write error appears on the final SDK chunk and in metrics. A cached reply carries the original usage counts and incurs zero additional provider cost.
+
+| Existing field | New measurement |
+| --- | --- |
+| `cache_hits` includes shared in-flight responses | `exact_hits`, `semantic_hits`, `coalesced_requests` |
+| `cache_misses` includes explicit bypass | `lookup_misses`, `cache_bypasses`, `cache_read_errors`, `cache_write_errors` |
+| `cache_hit_rate` uses all requests | `lookup_hit_rate` uses completed lookups only |
+| `provider_usage` counts accounted results | `provider_calls` counts dispatch attempts including built-in retries and fallback |
+| `saved_cost_usd` aggregates reuse | `cache_saved_usd`, `coalesced_saved_usd`, `unknown_cost_requests` |
+
+Read these via `router.stats()` or `router.metrics_snapshot()`. Prometheus metrics use the prefix `llm_router_` and counters have the suffix `_total`. Latency gauges `latency_p50_ms` and `latency_p95_ms` cover the last 2,048 successful calls in this process, including time spent consuming streams. The existing `X-Cache` and `cache_hit` remain compatible.
 
 ## Cache Warmup
 
@@ -566,7 +615,7 @@ MIT — see [LICENSE](LICENSE) for details.
 
 **llm-cache-router** — Python-библиотека в статусе beta для семантического кэширования LLM-запросов, мульти-провайдер роутинга и учёта стоимости. Кэш позволяет повторно использовать ответы без вызова провайдера; экономия зависит от нагрузки и настроек, подтверждённого production-бенчмарка здесь нет. Поддерживаются OpenAI, Anthropic, Gemini, Ollama, MiniMax, Qwen и OpenAI-compatible endpoints, три бэкенда кэша (in-memory / Redis / Qdrant), инвалидация и версионирование ключей, точное совпадение, стриминг и FastAPI-middleware с Prometheus-метриками. Бюджет резервируется до запроса. Для общих счётчиков на одном сервере доступен SQLite.
 
-В **v0.6.2** исправлены обработка неполных ответов, учёт токенов и обновление цен. После обновления кэш прогревается заново.
+В **v0.7.0** добавлены локальная оценка кэша на размеченных запросах, раздельные метрики и настраиваемая обработка сбоев хранилища.
 
 **Установка:**
 

@@ -21,7 +21,9 @@ class RetryConfig:
         max_delay_sec: float = 10.0,
         jitter: bool = True,
         retryable_exceptions: tuple[type[Exception], ...] = (Exception,),
+        on_retry: Callable[[], None] | None = None,
     ) -> None:
+        self.on_retry = on_retry
         self.attempts = attempts
         self.base_delay_sec = base_delay_sec
         self.max_delay_sec = max_delay_sec
@@ -38,6 +40,8 @@ async def with_retry(
     attempts = max(1, config.attempts)
     for attempt in range(attempts):
         try:
+            if attempt and config.on_retry:
+                config.on_retry()
             return await fn()
         except config.retryable_exceptions as exc:
             last_exc = exc

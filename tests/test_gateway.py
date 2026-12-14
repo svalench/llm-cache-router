@@ -165,3 +165,17 @@ async def test_sse_interruption_does_not_finish_or_cache():
             assert "[DONE]" not in r.text and "partial" in r.text and "interrupted" in r.text
             assert not app.state.router._flights
         assert len(calls) == 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_gateway_cache_source(stream, gateway):
+    client, calls = gateway
+    for extra, source in [
+        ({}, "provider"),
+        ({}, "exact"),
+        ({"Cache-Control": "no-store"}, "bypass"),
+    ]:
+        result = await client.post(CHAT, json=BODY | {"stream": stream}, headers=AUTH | extra)
+        assert result.headers["X-Cache-Source"] == source
+        assert result.headers["X-Cache"] == ("HIT" if source == "exact" else "MISS")
+    assert len(calls) == 2

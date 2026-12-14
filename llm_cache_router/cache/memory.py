@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
 
 
 class InMemorySemanticCache(CacheBackend):
-    def __init__(self, config: CacheConfig) -> None:
+    def __init__(self, config: CacheConfig, *, encoder: AsyncEncoder | None = None) -> None:
         self._config = config
         self._lock = asyncio.Lock()
         self._entries: list[CacheEntry] = []
@@ -32,7 +32,7 @@ class InMemorySemanticCache(CacheBackend):
         self._exact: OrderedDict[tuple[str, str | None, str, str], CacheEntry] = OrderedDict()
         self._use_faiss = faiss is not None
 
-        self._encoder = AsyncEncoder(config.embedding_model)
+        self._encoder = encoder or AsyncEncoder(config.embedding_model)
 
         self._evictions = 0
         self._expired_removed = 0

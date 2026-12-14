@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from importlib.util import find_spec
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -36,6 +36,8 @@ class CacheConfig(BaseModel):
       находиться — они игнорируются и со временем вытесняются по TTL.
     """
 
+    on_error: Literal["raise", "bypass"] = "raise"
+    operation_timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     backend: str = "memory"
     threshold: float = 0.92
     ttl: int = Field(default=3600, ge=1)
@@ -70,10 +72,14 @@ class TokenUsage(BaseModel):
     output_tokens: int = Field(default=0, ge=0)
 
 
+CacheSource = Literal["provider", "exact", "semantic", "coalesced", "bypass", "cache_error"]
+
+
 class LLMResponse(BaseModel):
     content: str
     provider_used: str
     model_used: str
+    cache_source: CacheSource = "provider"
     cache_hit: bool = False
     cache_similarity: float | None = None
     input_tokens: int = 0
@@ -97,6 +103,7 @@ class LLMStreamChunk(BaseModel):
     finish_reason: str = "stop"
     cost_known: bool = True
     cost_usd: float | None = None
+    cache_source: CacheSource = "provider"
     cache_hit: bool = False
     cache_similarity: float | None = None
 
@@ -120,6 +127,21 @@ class WarmupEntry(BaseModel):
 class RouterStats(BaseModel):
     cache_hit_rate: float
     total_requests: int
+    exact_hits: int = 0
+    semantic_hits: int = 0
+    coalesced_requests: int = 0
+    lookup_misses: int = 0
+    lookup_hit_rate: float = 0
+    cache_bypasses: int = 0
+    cache_errors: int = 0
+    cache_read_errors: int = 0
+    cache_write_errors: int = 0
+    provider_calls: int = 0
+    unknown_cost_requests: int = 0
+    cache_saved_usd: float = 0
+    coalesced_saved_usd: float = 0
+    latency_p50_ms: float | None = None
+    latency_p95_ms: float | None = None
     cache_hits: int = 0
     cache_misses: int = 0
     cache_evictions: int = 0

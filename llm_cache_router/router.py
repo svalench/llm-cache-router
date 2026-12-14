@@ -12,14 +12,16 @@ from typing import Any
 import httpx
 
 import llm_cache_router.providers  # noqa: F401
-from llm_cache_router.cache.base import CacheBackend
+from llm_cache_router.cache.base import CacheBackend, request_context
 from llm_cache_router.cache.memory import InMemorySemanticCache
+from llm_cache_router.cache.policy import transient
 from llm_cache_router.cache.qdrant import QdrantSemanticCache
 from llm_cache_router.cache.redis import RedisSemanticCache
 from llm_cache_router.cost.state import SQLiteState
 from llm_cache_router.cost.tracker import BudgetExceededError, CostTracker
 from llm_cache_router.models import (
     CacheConfig,
+    CacheSource,
     LLMResponse,
     LLMStreamChunk,
     Message,
@@ -29,6 +31,7 @@ from llm_cache_router.models import (
     TokenUsage,
     WarmupEntry,
 )
+from llm_cache_router.observability.outcomes import Outcomes
 from llm_cache_router.pricing.manager import get_pricing_manager
 from llm_cache_router.providers.base import (
     IncompleteStreamError,
@@ -73,6 +76,7 @@ class LLMRouter:
                 cache = CacheConfig(exact_match=True)
             if cache.backend != "memory" or not cache.exact_match:
                 raise ValueError("Privacy requires exact in-memory caching")
+        self._outcomes = Outcomes()
         self._provider_settings = providers
         self._providers = self._build_providers(providers)
         self._model_to_provider_names = self._build_model_index(providers)
@@ -145,15 +149,7 @@ class LLMRouter:
         tenant_id: str | None,
         user_id: str | None,
     ) -> str:
-        # Keep history and non-text messages strictly separated even in semantic mode.
-        context = [dict(msg) for msg in messages]
-        if (
-            context
-            and not self._config.exact_match
-            and context[-1].get("role") == "user"
-            and isinstance(context[-1].get("content"), str)
-        ):
-            context[-1].pop("content")
+        context = request_context(messages, self._config.exact_match)
         material = [
             "completion-v2",
             tenant_id,
@@ -206,9 +202,88 @@ class LLMRouter:
             if enabled:
                 self._flights.pop(key, None)
 
+    @staticmethod
+    def _cached_chunk(result: LLMResponse) -> LLMStreamChunk:
+        return LLMStreamChunk(
+            delta=result.content,
+            finish_reason=result.finish_reason,
+            provider_finish_reason=result.provider_finish_reason,
+            cost_known=result.cost_known,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            provider_used=result.provider_used,
+            model_used=result.model_used,
+            is_final=True,
+            cache_hit=True,
+            cache_source=result.cache_source,
+            cache_similarity=result.cache_similarity,
+            cost_usd=0.0,
+        )
+
+    async def _lookup(
+        self, messages: list[Message], model: str, scope: str, enabled: bool
+    ) -> tuple[LLMResponse | None, CacheSource]:
+        outcome = self._outcomes
+        source: CacheSource = "provider"
+        if not enabled:
+            outcome.cache_bypasses += 1
+            source = "bypass"
+        else:
+            try:
+                async with asyncio.timeout(self._config.operation_timeout):
+                    entry, similarity = await self._cache.get(messages, model=model, scope=scope)
+            except Exception as exc:
+                outcome.cache_read_errors += 1
+                if self._config.on_error != "bypass" or not transient(exc):
+                    raise
+                source = "cache_error"
+            else:
+                if entry is not None:
+                    if self._config.exact_match or entry.query == self._cache._messages_to_text(
+                        messages
+                    ):
+                        outcome.exact_hits += 1
+                        source = "exact"
+                    else:
+                        outcome.semantic_hits += 1
+                        source = "semantic"
+                    response = entry.response.model_copy(deep=True)
+                    await self._record_cache_hit(response.cost_usd)
+                    outcome.cache_saved_usd += response.cost_usd
+                    response.cache_hit = True
+                    response.cache_source = source
+                    response.cache_similarity = similarity
+                    response.cost_usd = 0
+                    return response, source
+                outcome.lookup_misses += 1
+        # Preserve the legacy counter, including explicit bypasses.
+        await self._record_cache_miss()
+        return None, source
+
+    async def _store(
+        self, messages: list[Message], response: LLMResponse, model: str, scope: str
+    ) -> None:
+        if (
+            response.finish_reason != "stop"
+            or not response.content
+            or response.cache_source == "cache_error"
+        ):
+            return
+        try:
+            async with asyncio.timeout(self._config.operation_timeout):
+                await self._cache.set(messages, response, model=model, scope=scope)
+        except Exception as exc:
+            self._outcomes.cache_write_errors += 1
+            if self._config.on_error != "bypass" or not transient(exc):
+                raise
+            response.cache_source = "cache_error"
+
     async def _shared(self, future: asyncio.Future[LLMResponse]) -> LLMResponse:
         response = (await asyncio.shield(future)).model_copy(deep=True)
         await self._record_cache_hit(response.cost_usd)
+        self._outcomes.coalesced_requests += 1
+        self._outcomes.coalesced_saved_usd += response.cost_usd
+        response.cache_source = "coalesced"
         response.cache_hit = True
         response.cost_usd = 0
         return response
@@ -224,17 +299,21 @@ class LLMRouter:
         user_id: str | None = None,
         cache: bool = True,
     ) -> LLMResponse:
+        requested_at = time.perf_counter()
         model = self._resolve(messages, model)
         max_tokens = self._limit(max_tokens)
         scope = self._scope(messages, temperature, max_tokens, tenant_id, user_id)
         await self._increment_total_requests()
         with self._flight(messages, model, scope, cache) as (flight, leader):
             if not leader:
-                return await self._shared(flight)
+                response = await self._shared(flight)
+                self._outcomes.latencies.append((time.perf_counter() - requested_at) * 1000)
+                return response
             with self._span("complete", model):
                 response = await self._complete(
                     messages, model, temperature, max_tokens, scope, cache
                 )
+            self._outcomes.latencies.append((time.perf_counter() - requested_at) * 1000)
             flight.set_result(response.model_copy(deep=True))
             return response
 
@@ -248,19 +327,9 @@ class LLMRouter:
         cache: bool,
         refresh: bool = False,
     ) -> LLMResponse:
-        entry, similarity = (
-            await self._cache.get(messages, model=model, scope=scope)
-            if cache and not refresh
-            else (None, None)
-        )
-        if entry is not None:
-            await self._record_cache_hit(entry.response.cost_usd)
-            cached = entry.response.model_copy(deep=True)
-            cached.cache_hit = True
-            cached.cache_similarity = similarity
-            cached.cost_usd = 0
+        cached, source = await self._lookup(messages, model, scope, cache and not refresh)
+        if cached is not None:
             return cached
-        await self._record_cache_miss()
         selected = await self._select_provider_model(model)
 
         async def call(key: str) -> LLMResponse:
@@ -276,8 +345,9 @@ class LLMRouter:
             response = await call(selected)
         response.cache_hit = False
         self._observe(response.provider_used, response.model_used, response.latency_ms)
-        if cache and response.finish_reason == "stop" and response.content:
-            await self._cache.set(messages, response, model=model, scope=scope)
+        response.cache_source = source
+        if cache:
+            await self._store(messages, response, model, scope)
         return response
 
     async def _account(self, response: LLMResponse, estimate: TokenUsage | None) -> None:
@@ -286,6 +356,8 @@ class LLMRouter:
         price = get_pricing_manager().get_or_none(f"{provider}/{model}")
         missing = not (usage.input_tokens or usage.output_tokens)
         response.cost_known = price is not None and (not missing or not any(price.values()))
+        if not response.cost_known:
+            self._outcomes.unknown_cost_requests += 1
         if missing and estimate is not None:
             usage = estimate
         try:
@@ -308,6 +380,7 @@ class LLMRouter:
         user_id: str | None = None,
         cache: bool = True,
     ) -> AsyncGenerator[LLMStreamChunk, None]:
+        requested_at = time.perf_counter()
         model = self._resolve(messages, model)
         max_tokens = self._limit(max_tokens)
         scope = self._scope(messages, temperature, max_tokens, tenant_id, user_id)
@@ -315,19 +388,7 @@ class LLMRouter:
         with self._flight(messages, model, scope, cache) as (flight, leader):
             if not leader:
                 result = await self._shared(flight)
-                final = LLMStreamChunk(
-                    delta=result.content,
-                    finish_reason=result.finish_reason,
-                    provider_finish_reason=result.provider_finish_reason,
-                    cost_known=result.cost_known,
-                    input_tokens=result.input_tokens,
-                    output_tokens=result.output_tokens,
-                    provider_used=result.provider_used,
-                    model_used=result.model_used,
-                    is_final=True,
-                    cache_hit=True,
-                    cost_usd=0.0,
-                )
+                final = self._cached_chunk(result)
             else:
                 async with aclosing(
                     self._stream(messages, model, temperature, max_tokens, scope, cache, flight)
@@ -341,6 +402,7 @@ class LLMRouter:
                         raise IncompleteStreamError("Missing completion signal")
         # A caller may stop reading immediately after the final event. Settle the
         # reservation, close the upstream generator and release followers first.
+        self._outcomes.latencies.append((time.perf_counter() - requested_at) * 1000)
         yield final
 
     async def _retry_stream(
@@ -357,6 +419,7 @@ class LLMRouter:
         for attempt in range(attempts):
             emitted = False
             try:
+                self._outcomes.attempt()
                 async with aclosing(
                     provider.stream(
                         messages=messages,
@@ -395,28 +458,11 @@ class LLMRouter:
         cache: bool,
         flight: asyncio.Future[LLMResponse],
     ) -> AsyncGenerator[LLMStreamChunk, None]:
-        entry, similarity = (
-            await self._cache.get(messages, model=model, scope=scope) if cache else (None, None)
-        )
-        if entry is not None:
-            await self._record_cache_hit(entry.response.cost_usd)
-            flight.set_result(entry.response.model_copy(update={"cost_usd": 0.0}))
-            yield LLMStreamChunk(
-                delta=entry.response.content,
-                finish_reason=entry.response.finish_reason,
-                provider_finish_reason=entry.response.provider_finish_reason,
-                cost_known=entry.response.cost_known,
-                input_tokens=entry.response.input_tokens,
-                output_tokens=entry.response.output_tokens,
-                provider_used=entry.response.provider_used,
-                model_used=entry.response.model_used,
-                is_final=True,
-                cache_hit=True,
-                cache_similarity=similarity,
-                cost_usd=0.0,
-            )
+        cached, source = await self._lookup(messages, model, scope, cache)
+        if cached is not None:
+            flight.set_result(cached)
+            yield self._cached_chunk(cached)
             return
-        await self._record_cache_miss()
         chain = (
             self._fallback.chain
             if self._strategy_type == RoutingStrategy.FALLBACK_CHAIN
@@ -438,6 +484,7 @@ class LLMRouter:
                     )
                     async with aclosing(stream):
                         async for chunk in stream:
+                            chunk.cache_source = source
                             chunk.provider_used = name
                             chunk.model_used = actual
                             parts.append(chunk.delta)
@@ -458,10 +505,10 @@ class LLMRouter:
                                 )
                                 chunk.cost_usd = result.cost_usd
                                 chunk.cost_known = result.cost_known
-                                if cache and result.finish_reason == "stop" and result.content:
-                                    await self._cache.set(
-                                        messages, result, model=model, scope=scope
-                                    )
+                                result.cache_source = source
+                                if cache:
+                                    await self._store(messages, result, model, scope)
+                                    chunk.cache_source = result.cache_source
                                 flight.set_result(result)
                                 yield chunk
                                 return
@@ -479,6 +526,7 @@ class LLMRouter:
         cost_stats = self._cost_tracker.stats()
         cache_stats = self._cache.stats()
         return RouterStats(
+            **self._outcomes.snapshot(),
             cache_hit_rate=round(self._cache_hits / total, 4),
             total_requests=self._total_requests,
             cache_hits=self._cache_hits,
@@ -499,6 +547,7 @@ class LLMRouter:
         cost_stats = self._cost_tracker.stats()
         cache_stats = self._cache.stats()
         return {
+            **self._outcomes.snapshot(),
             "total_requests": router_stats.total_requests,
             "cache_hits": router_stats.cache_hits,
             "cache_misses": router_stats.cache_misses,
@@ -579,7 +628,11 @@ class LLMRouter:
                             cache=True,
                             refresh=True,
                         )
-                    if not response.content or response.finish_reason != "stop":
+                    if (
+                        not response.content
+                        or response.finish_reason != "stop"
+                        or response.cache_source == "cache_error"
+                    ):
                         results["failed"] += 1
                         return
                     results["warmed"] += 1
@@ -615,6 +668,7 @@ class LLMRouter:
                 base_url=raw_cfg.get("base_url"),
                 timeout=float(raw_cfg.get("timeout", 30.0)),
                 retry=RetryConfig(
+                    on_retry=self._outcomes.attempt,
                     attempts=int(raw_cfg.get("retry_attempts", 3)),
                     base_delay_sec=float(raw_cfg.get("retry_base_delay", 0.5)),
                     max_delay_sec=float(raw_cfg.get("retry_max_delay", 10.0)),
@@ -672,6 +726,7 @@ class LLMRouter:
             provider_model_key, fallback_model=model
         )
         provider = self._providers[provider_name]
+        self._outcomes.attempt()
         response = await provider.complete(
             messages=messages,
             model=model_name,
