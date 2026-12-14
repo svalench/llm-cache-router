@@ -115,9 +115,11 @@ class OpenAIProvider(LLMProvider):
             if response.status_code >= 400:
                 raise ProviderError.http(self.config.name, response.status_code)
             async for line in response.aiter_lines():
-                if not line or not line.startswith("data: "):
+                if not line or not line.startswith("data:"):
                     continue
-                raw = line[6:].strip()
+                raw = line[5:].strip()
+                if not raw:
+                    continue
                 if raw == "[DONE]":
                     break
                 data = json.loads(raw)

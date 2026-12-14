@@ -43,6 +43,11 @@ class GeminiProvider(LLMProvider):
             data["systemInstruction"] = {"parts": system}
         return data
 
+    @staticmethod
+    def _text(candidate: dict[str, Any]) -> str:
+        parts = candidate.get("content", {}).get("parts", [])
+        return "".join(part.get("text", "") for part in parts if not part.get("thought"))
+
     async def complete(
         self,
         messages: list[Message],
@@ -68,7 +73,7 @@ class GeminiProvider(LLMProvider):
             if response.status_code >= 400:
                 raise ProviderError.http(self.config.name, response.status_code)
             data = response.json()
-            candidate = data["candidates"][0]["content"]["parts"][0]["text"]
+            candidate = self._text(data["candidates"][0])
             usage = data.get("usageMetadata", {})
             latency_ms = int((time.perf_counter() - started) * 1000)
             return LLMResponse(
@@ -116,9 +121,9 @@ class GeminiProvider(LLMProvider):
                 raise ProviderError.http(self.config.name, response.status_code)
 
             async for line in response.aiter_lines():
-                if not line or not line.startswith("data: "):
+                if not line or not line.startswith("data:"):
                     continue
-                raw = line[6:].strip()
+                raw = line[5:].strip()
                 if not raw:
                     continue
                 data = json.loads(raw)
@@ -131,8 +136,7 @@ class GeminiProvider(LLMProvider):
                 if not candidates:
                     continue
                 candidate = candidates[0]
-                parts = candidate.get("content", {}).get("parts", [])
-                delta = "".join(part.get("text", "") for part in parts)
+                delta = self._text(candidate)
                 finish_reason = candidate.get("finishReason")
                 is_final = (
                     finish_reason is not None and finish_reason != "FINISH_REASON_UNSPECIFIED"

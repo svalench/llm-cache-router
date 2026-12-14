@@ -25,6 +25,7 @@ class InMemorySemanticCache(CacheBackend):
         self._config = config
         self._lock = asyncio.Lock()
         self._entries: list[CacheEntry] = []
+        self._positions: dict[tuple[str, str | None, str, str], int] = {}
         self._faiss_index: Any = None
         self._vectors: list[np.ndarray] = []
         self._dimension = 0
@@ -130,6 +131,15 @@ class InMemorySemanticCache(CacheBackend):
                 self._rebuild_index()
             if self._dimension != embedding.size:
                 raise ValueError("Embedding dimension changed")
+            identity = (entry.key_version, model, scope, query_text)
+            pos = self._positions.get(identity)
+            if pos is not None:
+                # A forced warmup replaces the old value even if both scores tie.
+                self._entries[pos] = entry
+                self._vectors[pos] = embedding.astype(np.float32)
+                self._rebuild_index()
+                return
+            self._positions[identity] = len(self._entries)
             self._entries.append(entry)
             self._vectors.append(embedding.astype(np.float32))
             if self._use_faiss and self._faiss_index is not None:
@@ -243,6 +253,10 @@ class InMemorySemanticCache(CacheBackend):
         }
 
     def _rebuild_index(self) -> None:
+        self._positions = {
+            (entry.key_version, entry.model, entry.scope, entry.query): i
+            for i, entry in enumerate(self._entries)
+        }
         if not self._use_faiss or not self._dimension:
             return
         self._faiss_index = faiss.IndexFlatIP(self._dimension)
